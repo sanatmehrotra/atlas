@@ -152,7 +152,7 @@ pub struct AgentCatalog {
 ///
 /// `reason` is one of "discovery" | "refresh" | "install" | "uninstall" |
 /// "settings" | "spawn" | "restart" | "sign-in" | "provider-key".
-pub fn emit_catalog_changed(app: &AppHandle, reason: &str) {
+pub fn emit_catalog_changed<R: tauri::Runtime>(app: &AppHandle<R>, reason: &str) {
     let _ = app.emit(
         "atlas:agent-catalog:changed",
         serde_json::json!({ "reason": reason }),
