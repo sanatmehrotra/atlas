@@ -83,7 +83,21 @@ test("a seeded scenario opens on its conversation and raises its scripted prompt
       .getByRole("paragraph")
       .filter({ hasText: /^Add a disabled state to the Button component/ }),
   ).toBeVisible();
-  await expect(page.getByTestId("permission-card")).toBeVisible({ timeout: 30_000 });
+  const card = page.getByTestId("permission-card");
+  await expect(card).toBeVisible({ timeout: 30_000 });
+  // The command in the second option must not spill over the one-time approval.
+  const always = card.getByRole("button", { name: /don't ask again for commands/ });
+  expect(await always.evaluate((button) => button.scrollHeight - button.clientHeight)).toBe(0);
+  const once = card.getByRole("button", { name: "1 Yes ↵", exact: true });
+  // Let the composer collapse on blur before Playwright aims at the button's center.
+  await once.focus();
+  await once.click();
+  const decision = await page.evaluate(
+    () =>
+      window.__atlasMock?.calls().find((call) => call.cmd === "agents_respond_permission")?.args
+        ?.decision,
+  );
+  expect(decision).toMatchObject({ option_id: "allow_once" });
 });
 
 test("a new chat starts no agent session until the user writes", async ({ page }) => {
