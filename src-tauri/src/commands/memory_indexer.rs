@@ -1348,7 +1348,7 @@ mod tests {
         assert!(registry.queue.overflow.lock().is_empty());
     }
 
-    /// A slow extraction (a gateway call can take 60 s) must not hold up the
+    /// A slow extraction (a model call can take 60 s) must not hold up the
     /// index pass queued behind it.
     #[tokio::test]
     async fn extraction_does_not_hold_up_indexing() {

@@ -334,9 +334,20 @@ pub fn memory_summarizer_get(project_path: String) -> Result<SummarizerPref, Str
 }
 
 #[tauri::command(async)]
-pub fn memory_summarizer_set(project_path: String, pref: SummarizerPref) -> Result<(), String> {
-    let payload = serde_json::to_string_pretty(&pref).map_err(|e| e.to_string())?;
-    write_confirmed(&summarizer_path(&project_path), &payload)
+pub fn memory_summarizer_set(
+    project_path: String,
+    pref: SummarizerPref,
+    extractor: State<'_, std::sync::Arc<super::memory_extract::Extractor>>,
+) -> Result<(), String> {
+    set_summarizer_pref(&project_path, &pref)?;
+    extractor.resume();
+    Ok(())
+}
+
+/// Save the user's choice of model for `project_path`.
+pub(crate) fn set_summarizer_pref(project_path: &str, pref: &SummarizerPref) -> Result<(), String> {
+    let payload = serde_json::to_string_pretty(pref).map_err(|e| e.to_string())?;
+    write_confirmed(&summarizer_path(project_path), &payload)
 }
 
 #[cfg(test)]
@@ -406,7 +417,7 @@ mod tests {
         chosen.mode = "provider".into();
         chosen.provider = "openai".into();
         chosen.model = "gpt-4o".into();
-        memory_summarizer_set(p.clone(), chosen).unwrap();
+        set_summarizer_pref(&p, &chosen).unwrap();
         MemorySharingState::new()
             .set_from_external_sessions(&p, true)
             .unwrap();

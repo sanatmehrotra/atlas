@@ -1438,6 +1438,7 @@ export interface MemoryResponses {
   memory_from_external_sessions_set: Unit;
   memory_summarizer_get: SummarizerPref;
   memory_summarizer_set: Unit;
+  memory_extraction_paused: null;
   memory_get_state: SharedState;
   memory_list_events: MemoryEvent[];
   memory_query: MemoryEvent[];
@@ -1538,6 +1539,7 @@ export const memoryHandlers: TypedHandlers<MemoryResponses> = {
     summarizers.set(String(projectPath), pref as SummarizerPref);
     return null;
   },
+  memory_extraction_paused: (): null => null,
 
   // ── shared cross-agent memory ────────────────────────────────────────────
   memory_get_state: ({ projectPath }): SharedState => foldEvents(eventsFor(String(projectPath))),

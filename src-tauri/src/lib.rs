@@ -1052,6 +1052,7 @@ pub fn run() {
             commands::memory_sharing::memory_from_external_sessions_get,
             commands::memory_sharing::memory_from_external_sessions_set,
             commands::memory_sharing::memory_summarizer_get,
+            commands::memory_extract::memory_extraction_paused,
             commands::memory_sharing::memory_summarizer_set,
             commands::shared_memory::memory_get_state,
             commands::shared_memory::memory_query,

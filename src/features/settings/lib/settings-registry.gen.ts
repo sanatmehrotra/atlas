@@ -166,7 +166,8 @@ export interface AppSettings {
   /**
    * Once a day, when there are new sessions, ask the memory model to propose changes to shared
    * memory (add, merge, archive, rewrite, link). Proposals wait in Memory > Review; nothing is
-   * applied without you. Uses the same model and consent as extraction.
+   * applied without you. Runs only in a project with a provider chosen in the Memory panel: the
+   * same model, key and consent as extraction.
    */
   memoryDreams: boolean;
   /**
