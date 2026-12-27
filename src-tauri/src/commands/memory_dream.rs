@@ -190,14 +190,15 @@ fn prepare(
     )))
 }
 
-/// The active and candidate entries a dream sees, by id, at most
-/// [`dream::MAX_MEMORIES`], each with whether it is protected and what its
+/// The active and candidate entries a dream sees, most recently written first,
+/// at most [`dream::MAX_MEMORIES`] (the prompt's cap may show fewer still), each with whether it is protected and what its
 /// citations say.
 fn dream_memories(store: &RecordStore, now: i64) -> anyhow::Result<Vec<DreamMemory>> {
     let mut entries = store.durable_active()?;
     entries.extend(store.list_state(State::Candidate, 200)?);
     entries.sort_by_key(|e| e.id);
     entries.dedup_by_key(|e| e.id);
+    entries.sort_by_key(|e| std::cmp::Reverse((e.updated_at, e.id)));
     entries.truncate(dream::MAX_MEMORIES);
     let files =
         atlas_memory::citation::FileResolver::with_worktrees(store.root(), store.scope_dirs());

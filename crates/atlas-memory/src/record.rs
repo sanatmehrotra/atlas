@@ -3340,7 +3340,7 @@ impl RecordStore {
         live_notes(&conn, raws)
     }
 
-    /// Note that a dream was attempted at `at`, before the model is called,
+    /// Note that a dream was attempted at `at`, whatever the model answered,
     /// so a dream that fails or times out is not retried on every health
     /// pass. One row: a later attempt replaces it.
     pub fn record_dream_attempt(&self, at: i64) -> Result<()> {
