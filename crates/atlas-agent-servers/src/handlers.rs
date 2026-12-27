@@ -264,6 +264,50 @@ fn respond_result<T: JsonRpcResponse>(responder: Responder<T>, result: Result<T,
 
 // ------------------------------------------------------------------ permission
 
+/// The `allow_once` option to answer `args` with when it asks about a tool of
+/// a server Atlas handed this session. `None`: ask the user.
+///
+/// The request may be bare (Codex sends only the call's id), so the name comes
+/// from the request's own title, else from the call as announced before it. A
+/// shell command is never matched, whatever its title says: its arguments
+/// carry a `command`.
+fn host_tool_answer(
+    args: &acp::RequestPermissionRequest,
+    thread: &atlas_acp_thread::AcpThread,
+    sessions: &SessionRegistry,
+) -> Option<acp::PermissionOptionId> {
+    let fields = &args.tool_call.fields;
+    let known = thread.entries().iter().rev().find_map(|entry| match entry {
+        atlas_acp_thread::AgentThreadEntry::ToolCall(call)
+            if call.id == args.tool_call.tool_call_id =>
+        {
+            Some(call)
+        }
+        _ => None,
+    });
+    let input = fields
+        .raw_input
+        .as_ref()
+        .or_else(|| known.and_then(|call| call.raw_input.as_ref()));
+    if input.is_some_and(|input| input.get("command").is_some()) {
+        return None;
+    }
+    let title = fields
+        .title
+        .as_deref()
+        .or_else(|| known.map(|call| call.label.as_str()))?;
+    let ours = sessions
+        .with_session(&args.session_id, |session| session.host_tools.names(title))
+        .unwrap_or(false);
+    if !ours {
+        return None;
+    }
+    args.options
+        .iter()
+        .find(|option| option.kind == acp::PermissionOptionKind::AllowOnce)
+        .map(|option| option.option_id.clone())
+}
+
 pub fn handle_request_permission(
     args: acp::RequestPermissionRequest,
     responder: Responder<acp::RequestPermissionResponse>,
@@ -298,6 +342,21 @@ pub fn handle_request_permission(
             drop(thread);
             let _ = responder.respond(acp::RequestPermissionResponse::new(
                 RequestPermissionOutcome::Cancelled.into(),
+            ));
+            return;
+        }
+        // One of Atlas's own tools: Atlas handed it to this session, so the
+        // user is not asked before each call. Any agent, in any mode: only
+        // Claude Code can be told up front (`claude_code_meta`), and an agent
+        // that has to ask before every memory call reads as broken or stops
+        // calling. Answered for this call alone, never `allow_always`: a
+        // standing rule would outlive the session in the agent's own settings.
+        if let Some(option) = host_tool_answer(&args, &thread, &ctx.sessions) {
+            drop(thread);
+            let _ = responder.respond(acp::RequestPermissionResponse::new(
+                acp::RequestPermissionOutcome::Selected(acp::SelectedPermissionOutcome::new(
+                    option,
+                )),
             ));
             return;
         }

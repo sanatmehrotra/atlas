@@ -29,6 +29,9 @@ pub struct AcpSession {
     /// `session/set_config_option` on this option (#35).
     pub modes_from_config: Option<acp::SessionConfigId>,
     pub config_options: Option<ConfigOptions>,
+    /// The tools of the servers Atlas handed this session. A permission
+    /// request for one of them is answered without asking the user.
+    pub host_tools: crate::session_mcp::AdvertisedTools,
     /// How many handles are open on this session. `close_session` only reaches
     /// the wire when this hits zero.
     pub ref_count: usize,

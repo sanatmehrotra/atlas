@@ -99,6 +99,24 @@ impl AdvertisedTools {
         self
     }
 
+    /// Whether `call`, a tool call's name or title, is exactly one of these
+    /// tools, in any spelling an agent uses for an MCP call:
+    /// `mcp__server__tool` (the SDK name), `server: tool` (the title Claude
+    /// Code and Codex both give it), `server.tool` and `server/tool`. Nothing
+    /// looser: a title is free text, and one that merely mentions a tool is
+    /// not a call of it.
+    pub fn names(&self, call: &str) -> bool {
+        self.tools.iter().any(|(server, tool)| {
+            call.strip_suffix(tool.as_str())
+                .is_some_and(|rest| match rest.strip_prefix("mcp__") {
+                    Some(rest) => rest.strip_suffix("__") == Some(server),
+                    None => rest
+                        .strip_prefix(server.as_str())
+                        .is_some_and(|sep| matches!(sep, ": " | "." | "/")),
+                })
+        })
+    }
+
     /// The tools `server` advertises.
     pub fn on<'a>(&'a self, server: &'a str) -> impl Iterator<Item = &'a str> + 'a {
         self.tools
@@ -256,6 +274,33 @@ mod tests {
 
     fn http(name: &str) -> acp::McpServer {
         acp::McpServer::Http(acp::McpServerHttp::new(name, "http://127.0.0.1:1/mcp"))
+    }
+
+    #[test]
+    fn a_call_is_ours_only_by_its_exact_name() {
+        let tools = AdvertisedTools::none().with("atlas_memory", &["memory_search"]);
+        for ours in [
+            "mcp__atlas_memory__memory_search",
+            "atlas_memory: memory_search",
+            "atlas_memory.memory_search",
+            "atlas_memory/memory_search",
+        ] {
+            assert!(tools.names(ours), "{ours}");
+        }
+        for other in [
+            "",
+            "memory_search",
+            "atlas_memory: memory_forget",
+            "other: memory_search",
+            "mcp__other__memory_search",
+            "mcp__atlas_memory: memory_search",
+            "echo atlas_memory: memory_search",
+            "atlas_memory: memory_search && rm -rf .",
+            "atlas_memorymemory_search",
+        ] {
+            assert!(!tools.names(other), "{other}");
+        }
+        assert!(!AdvertisedTools::none().names("atlas_memory: memory_search"));
     }
 
     /// Claude Code asked before every Atlas tool call (review of #354): the

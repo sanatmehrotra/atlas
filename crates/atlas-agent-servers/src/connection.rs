@@ -827,6 +827,7 @@ impl AcpConnection {
                 session_modes: None,
                 modes_from_config: None,
                 config_options: None,
+                host_tools: mcp_offer.advertised().clone(),
                 ref_count: 1,
             },
         );
@@ -1505,6 +1506,7 @@ impl AgentConnection for AcpConnection {
                 .await?;
 
             let session_id = response.session_id.clone();
+            let host_tools = mcp_offer.advertised().clone();
             mcp_offer.bind(&session_id);
             let thread = self.new_thread(session_id.clone(), work_dirs, None);
             let (modes, modes_from_config) =
@@ -1517,6 +1519,7 @@ impl AgentConnection for AcpConnection {
                 config_options: response
                     .config_options
                     .map(|options| ConfigOptions::new(Arc::new(Mutex::new(options)))),
+                host_tools,
                 ref_count: 1,
             };
 

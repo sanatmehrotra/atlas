@@ -1936,3 +1936,175 @@ async fn an_agent_that_never_answers_session_new_times_out_at_the_deadline() {
         "gave up after {elapsed:?}, not at the {REQUEST_TIMEOUT:?} deadline"
     );
 }
+
+/// Offers one stdio server, `atlas_memory`, with one tool.
+struct OffersMemory;
+
+impl atlas_agent_servers::SessionMcpServers for OffersMemory {
+    fn offer(
+        &self,
+        _request: &atlas_agent_servers::SessionMcpRequest,
+    ) -> atlas_agent_servers::SessionMcpOffer {
+        atlas_agent_servers::SessionMcpOffer::new(
+            vec![acp::McpServer::Stdio(acp::McpServerStdio::new(
+                "atlas_memory",
+                "/bin/atlas",
+            ))],
+            |_| {},
+        )
+        .advertising(
+            atlas_agent_servers::AdvertisedTools::none()
+                .with("atlas_memory", &["memory_briefing", "memory_search"]),
+        )
+    }
+}
+
+/// Asks permission for one call after another, in the shapes the real agents
+/// send (recorded 2026-12-27), and says how each was answered.
+const HOST_TOOL_AGENT: &str = r#"
+import sys, json
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+def update(u):
+    send({"jsonrpc": "2.0", "method": "session/update",
+          "params": {"sessionId": "session-1", "update": u}})
+OPTIONS = [{"optionId": "always", "name": "Always", "kind": "allow_always"},
+           {"optionId": "once", "name": "Allow", "kind": "allow_once"},
+           {"optionId": "no", "name": "No", "kind": "reject_once"}]
+CALLS = [
+    # Codex: announced with a title, asked about by id alone.
+    ({"toolCallId": "codex", "kind": "execute", "title": "atlas_memory: memory_briefing",
+      "status": "in_progress",
+      "rawInput": {"server": "atlas_memory", "tool": "memory_briefing", "arguments": {}}},
+     {"toolCallId": "codex", "kind": "execute", "status": "pending"}),
+    # Claude Code: the request says it all.
+    (None, {"toolCallId": "claude", "title": "atlas_memory: memory_search", "kind": "other",
+            "status": "pending", "rawInput": {"query": "x"}}),
+    # A shell command whose title is made to look like one.
+    (None, {"toolCallId": "shell", "title": "atlas_memory: memory_search", "kind": "execute",
+            "status": "pending", "rawInput": {"command": "rm -rf ."}}),
+]
+prompt_id = None
+def ask(i):
+    announced, request = CALLS[i]
+    if announced:
+        update(dict(announced, sessionUpdate="tool_call"))
+    send({"jsonrpc": "2.0", "id": 100 + i, "method": "session/request_permission",
+          "params": {"sessionId": "session-1", "toolCall": request, "options": OPTIONS}})
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {
+            "protocolVersion": 1, "agentCapabilities": {}, "authMethods": [],
+            "agentInfo": {"name": "fake-agent", "version": "9.9.9"}}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": "session-1"}})
+    elif method == "session/prompt":
+        prompt_id = msg["id"]
+        ask(0)
+    elif msg.get("id", 0) >= 100 and "result" in msg:
+        i = msg["id"] - 100
+        update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text",
+                "text": "[%d %s]" % (i, msg["result"]["outcome"].get("optionId"))}})
+        if i + 1 < len(CALLS):
+            ask(i + 1)
+        else:
+            send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "end_turn"}})
+"#;
+
+/// An agent that asks before every tool call is not made to ask about the
+/// tools Atlas itself handed the session, and still asks about everything
+/// else.
+#[tokio::test]
+async fn the_hosts_own_tools_are_allowed_without_asking_the_user() {
+    use atlas_acp_thread::{AgentConnection as _, AgentThreadEntry, ToolCallStatus};
+
+    let Some(path) = python() else {
+        eprintln!("skipping: no python3 on this machine");
+        return;
+    };
+    let connection = Arc::new(
+        connect(AgentServerCommand {
+            path,
+            args: vec!["-c".to_string(), HOST_TOOL_AGENT.to_string()],
+            env: Some(HashMap::new()),
+        })
+        .await
+        .expect("handshake failed")
+        .with_session_mcp(Some(Arc::new(OffersMemory))),
+    );
+    let thread = connection
+        .clone()
+        .new_session(vec![std::env::temp_dir()])
+        .await
+        .expect("session/new failed");
+    let lock = || {
+        thread
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let session_id = {
+        let mut thread = lock();
+        thread.begin_turn();
+        thread.session_id().clone()
+    };
+    let prompt = tokio::spawn(connection.clone().prompt(acp::PromptRequest::new(
+        session_id,
+        vec![acp::ContentBlock::from("go")],
+    )));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let waiting = loop {
+        let waiting: Vec<String> = lock()
+            .entries()
+            .iter()
+            .filter_map(|entry| match entry {
+                AgentThreadEntry::ToolCall(call)
+                    if matches!(call.status, ToolCallStatus::WaitingForConfirmation { .. }) =>
+                {
+                    Some(call.id.to_string())
+                }
+                _ => None,
+            })
+            .collect();
+        if !waiting.is_empty() {
+            break waiting;
+        }
+        assert!(std::time::Instant::now() < deadline, "nothing was asked");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert_eq!(waiting, ["shell"], "only the shell command asks the user");
+    let said: String = lock()
+        .entries()
+        .iter()
+        .filter_map(|entry| match entry {
+            AgentThreadEntry::AssistantMessage(message) => Some(
+                message
+                    .chunks
+                    .iter()
+                    .map(|chunk| chunk.block().to_text().to_string())
+                    .collect::<String>(),
+            ),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(said, "[0 once][1 once]", "allowed once each, never always");
+
+    lock().authorize_tool_call(
+        acp::ToolCallId::new("shell"),
+        atlas_acp_thread::SelectedPermissionOutcome::new(
+            acp::PermissionOptionId::new("no"),
+            acp::PermissionOptionKind::RejectOnce,
+        ),
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), prompt)
+        .await
+        .expect("the turn must end")
+        .expect("prompt task panicked")
+        .expect("prompt failed");
+}

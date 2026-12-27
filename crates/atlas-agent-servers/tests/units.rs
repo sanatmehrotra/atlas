@@ -40,6 +40,7 @@ fn registered(registry: &SessionRegistry, id: &str) -> Arc<Mutex<AcpThread>> {
             session_modes: None,
             modes_from_config: None,
             config_options: None,
+            host_tools: Default::default(),
             ref_count: 1,
         },
     );
