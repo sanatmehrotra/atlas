@@ -471,7 +471,7 @@ mod tests {
         ];
         assert_eq!(captured(&codex), ["/p/README.md"]);
         // `locations` is optional in ACP; the diff names the file as well.
-        let mut diff_only = codex.clone();
+        let mut diff_only = codex;
         diff_only[0]["locations"] = serde_json::json!([]);
         assert_eq!(captured(&diff_only), ["/p/README.md"]);
 
