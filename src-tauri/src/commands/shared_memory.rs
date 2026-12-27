@@ -27,7 +27,7 @@
 //! Every method may touch disk. Commands run it on the blocking pool; the
 //! capture path already runs off the delta thread.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -476,6 +476,9 @@ struct Inner {
     clock: Clock,
     /// Told about every write (see [`MemoryChanged`]).
     on_change: Mutex<Option<ChangeListener>>,
+    /// What each session has opened in full, `(scope, session, entry)`, so
+    /// opening a memory twice counts as one use of it.
+    opened: Mutex<HashSet<(PathBuf, String, i64)>>,
 }
 
 /// Cheaply-cloneable handle to shared memory (Arc inside, like
@@ -484,6 +487,9 @@ struct Inner {
 pub struct SharedMemoryStore {
     inner: Arc<Inner>,
 }
+
+/// See [`Inner::opened`].
+const OPENED_MAX: usize = 10_000;
 
 impl Default for SharedMemoryStore {
     fn default() -> Self {
@@ -516,6 +522,7 @@ impl SharedMemoryStore {
                 live: Mutex::new(HashMap::new()),
                 clock,
                 on_change: Mutex::new(None),
+                opened: Mutex::new(HashSet::new()),
             }),
         }
     }
@@ -1064,8 +1071,36 @@ impl SharedMemoryStore {
         Ok(gone)
     }
 
+    /// One entry in full (`memory_get`), stamped as used. The first time a
+    /// session opens a memory it did not write counts as a use of it.
+    pub fn open_entry(
+        &self,
+        project_path: &str,
+        id: i64,
+        session: &str,
+    ) -> Result<Option<Entry>, String> {
+        let store = store_for(project_path)?;
+        let e = |e: anyhow::Error| format!("{e:#}");
+        let entry = store.get(id, (self.inner.clock)()).map_err(e)?;
+        if let Some(entry) = &entry {
+            let mut opened = self.inner.opened.lock();
+            // Only what keeps a use from counting twice; a very long run of
+            // the app may count some again.
+            if opened.len() >= OPENED_MAX {
+                opened.clear();
+            }
+            let first = opened.insert((store.root().to_path_buf(), session.to_string(), id));
+            drop(opened);
+            if first && entry.session_id != session {
+                store.count_use(id).map_err(e)?;
+            }
+        }
+        Ok(entry)
+    }
+
     /// One entry by id (`memory_get`), stamped as used. `Ok(None)` when there
     /// is no such entry.
+    #[cfg(test)]
     pub fn get_entry(&self, project_path: &str, id: i64) -> Result<Option<Entry>, String> {
         let store = store_for(project_path)?;
         store
@@ -2878,6 +2913,34 @@ mod tests {
             record::State::Archived
         );
         assert!(store.links(record::LINK_CONTRADICTS).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&p);
+    }
+
+    /// The briefing ranks by use, and nothing ever counted one: in a record
+    /// of 506 memories every count was zero.
+    #[test]
+    fn opening_a_memory_counts_as_one_use_per_session_and_not_its_writers() {
+        let p = temp_project("uses");
+        let memory = SharedMemoryStore::default();
+        let w = Writer {
+            agent: "codex".into(),
+            session_id: "writer".into(),
+        };
+        let id = memory
+            .remember(&p, &w, EntryKind::Fact, "CI runs on arm64", "", None, &[])
+            .unwrap()
+            .entry
+            .id;
+        for session in ["writer", "a", "a", "b"] {
+            assert!(memory.open_entry(&p, id, session).unwrap().is_some());
+        }
+        let store = store_for(&p).unwrap();
+        assert_eq!(store.peek(id).unwrap().unwrap().uses, 2);
+        assert!(memory.open_entry(&p, id + 99, "a").unwrap().is_none());
+        assert!(
+            store.check().unwrap().is_empty(),
+            "a count is not a revision"
+        );
         let _ = std::fs::remove_dir_all(&p);
     }
 

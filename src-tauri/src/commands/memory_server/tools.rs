@@ -241,8 +241,8 @@ pub(super) fn tools() -> Vec<Tool> {
         ),
         tool(
             "memory_search",
-            "Search shared memory and the project's indexed documents (docs, conventions, feature \
-             notes, codebase summaries). Returns the best matches first: `entries` from shared \
+            "Search shared memory and the project's indexed documents (instruction files, agents' \
+             memory files, notes, recorded sessions; not source code). Returns the best matches first: `entries` from shared \
              memory, `documents` from the index. Call it before asking the user about project \
              history or established patterns, and before trying an approach that may have failed. \
              Pass kinds [\"plan\", \"file_changed\"] to search working memory instead.",
@@ -1229,7 +1229,7 @@ fn record_call(
                 Ok(a) => a,
                 Err(refused) => return refused,
             };
-            match memory.get_entry(&grant.cwd, args.id) {
+            match memory.open_entry(&grant.cwd, args.id, &grant.session_id) {
                 Ok(Some(entry)) => {
                     let one = std::slice::from_ref(&entry);
                     let checked = check_entries(sources, &grant.cwd, one);

@@ -128,12 +128,17 @@ impl SessionReads {
 // ── Ranking ──────────────────────────────────────────────────────────────────
 
 /// An entry's index rank: recency (two-week half-life, from its last use or
-/// write, whichever is later) + ln(1 + use count) + confidence.
+/// write, whichever is later) + ln(1 + use count) + confidence. Uses count for
+/// at most [`USES_MAX`]: what the index shows gets opened, and without a cap
+/// what was opened would hold its place for good.
 pub(super) fn score(e: &Entry, now: i64) -> f64 {
     let last = e.last_used_at.unwrap_or(0).max(e.updated_at);
     let age = now.saturating_sub(last).max(0) as f64;
-    0.5f64.powf(age / HALF_LIFE_MS) + (1.0 + f64::from(e.uses)).ln() + e.confidence
+    0.5f64.powf(age / HALF_LIFE_MS) + (1.0 + f64::from(e.uses)).ln().min(USES_MAX) + e.confidence
 }
+
+/// The most use count adds to [`score`]: as much as being written just now.
+const USES_MAX: f64 = 1.0;
 
 /// The index over `entries` (any mix of kinds; working memory is ignored):
 /// each durable kind's best entries up to its display cap, then, best first

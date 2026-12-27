@@ -2159,11 +2159,18 @@ impl RecordStore {
         }))
     }
 
-    /// Whether `id` is still a live entry, WITHOUT stamping it as used.
-    ///
-    /// [`Self::get`] marks an entry used, and use count feeds ranking, so the
-    /// search-side liveness filter cannot read through `get` without inflating
-    /// the score of every entry it checks.
+    /// Count one use of `id`: a session other than its writer's opened it in
+    /// full. Once per session is the caller's to see to. The count ranks the
+    /// briefing's index, and nothing else ([`search`](Self::search) never
+    /// rewards what an earlier search returned).
+    pub fn count_use(&self, id: i64) -> Result<()> {
+        self.conn()
+            .execute("UPDATE entries SET uses = uses + 1 WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Whether `id` is still a live entry, WITHOUT stamping it as used: a
+    /// liveness check is not a use.
     pub fn exists(&self, id: i64) -> Result<bool> {
         Ok(self
             .conn()
