@@ -750,6 +750,14 @@ const OWN_SERVERS: [&str; 4] = ["atlas_memory", "atlas_code", "atlas_ui", "atlas
 /// the native agent, in the tool name or the title.
 fn is_external(call: &atlas_agent_wire::ToolCall) -> bool {
     is_external_parts(&call.tool_name, call.title.as_deref(), call.kind.as_deref())
+        || calls_a_foreign_server(&call.arguments)
+}
+
+/// Codex sends an MCP call as an `execute` titled `<server>: <tool>`, which a
+/// shell command's title can look like too; its input names both plainly.
+fn calls_a_foreign_server(input: &serde_json::Value) -> bool {
+    let named = |key: &str| input.get(key).and_then(serde_json::Value::as_str);
+    named("tool").is_some() && named("server").is_some_and(|s| !OWN_SERVERS.contains(&s))
 }
 
 /// [`is_external`] over a call's name, title and ACP kind.
@@ -1689,6 +1697,16 @@ mod tests {
             None
         )));
         assert!(!is_external(&call("atlas_code.grep", None, None)));
+        // Codex (recorded 2026-12-27, codex-acp 2.18.0).
+        let codex = |server: &str| {
+            let title = format!("{server}: search");
+            let mut call = call(&title, Some(&title), Some("execute"));
+            call.arguments =
+                serde_json::json!({"server": server, "tool": "search", "arguments": {}});
+            call
+        };
+        assert!(is_external(&codex("acme")));
+        assert!(!is_external(&codex("atlas_memory")));
         assert!(!is_external(&call(
             "Edit src/foo.rs",
             Some("Edit src/foo.rs"),
