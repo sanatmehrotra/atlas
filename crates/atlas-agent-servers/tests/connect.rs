@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use agent_client_protocol::schema::v1 as acp;
+use agent_client_protocol::v1::schema as acp;
 use atlas_acp_thread::{event_channel, AgentId, LoadError};
 use atlas_agent_servers::*;
 
@@ -2107,4 +2107,96 @@ async fn the_hosts_own_tools_are_allowed_without_asking_the_user() {
         .expect("the turn must end")
         .expect("prompt task panicked")
         .expect("prompt failed");
+}
+
+/// Signs in with an `env_var` method, and ends a turn with its token counts.
+const FIELDS_AGENT: &str = r#"
+import sys, json
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {
+            "protocolVersion": 1, "agentCapabilities": {}, "authMethods": [
+                {"id": "browser", "name": "Browser"},
+                {"id": "key", "name": "API key", "type": "env_var",
+                 "vars": [{"name": "FAKE_KEY"}], "link": "https://example.invalid/keys"}]}})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"sessionId": "session-1"}})
+    elif method == "session/prompt":
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {"stopReason": "end_turn",
+              "usage": {"totalTokens": 30, "inputTokens": 4, "outputTokens": 6,
+                        "cachedReadTokens": 20}}})
+"#;
+
+/// Fields agents send that the schema crate has dropped, or marks for
+/// removal. Nothing fails when they stop being read: sign-in loses its form
+/// and every session reads as zero tokens.
+#[tokio::test]
+async fn an_env_var_sign_in_and_a_turns_token_counts_are_still_read() {
+    use atlas_acp_thread::AgentConnection as _;
+
+    let Some(path) = python() else {
+        eprintln!("skipping: no python3 on this machine");
+        return;
+    };
+    let connection = Arc::new(
+        connect(AgentServerCommand {
+            path,
+            args: vec!["-c".to_string(), FIELDS_AGENT.to_string()],
+            env: Some(HashMap::new()),
+        })
+        .await
+        .expect("handshake failed"),
+    );
+    let kept: Vec<_> = connection
+        .auth_methods()
+        .iter()
+        .map(|method| {
+            method
+                .meta()
+                .and_then(|meta| meta.get(atlas_agent_servers::ENV_VAR_AUTH_META))
+                .cloned()
+        })
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            None,
+            Some(serde_json::json!({
+                "vars": [{ "name": "FAKE_KEY" }],
+                "link": "https://example.invalid/keys",
+            }))
+        ]
+    );
+
+    let thread = connection
+        .clone()
+        .new_session(vec![std::env::temp_dir()])
+        .await
+        .expect("session/new failed");
+    let session_id = thread
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .session_id()
+        .clone();
+    let answer = connection
+        .prompt(acp::PromptRequest::new(
+            session_id,
+            vec![acp::ContentBlock::from("go")],
+        ))
+        .await
+        .expect("prompt failed");
+    let usage = answer.usage.expect("the turn's token counts");
+    assert_eq!(
+        (
+            usage.input_tokens,
+            usage.output_tokens,
+            usage.cached_read_tokens
+        ),
+        (4, 6, Some(20))
+    );
 }

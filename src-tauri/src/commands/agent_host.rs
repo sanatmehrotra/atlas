@@ -48,7 +48,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
-use agent_client_protocol::schema::v1 as acp;
+use agent_client_protocol::v1::schema as acp;
 use atlas_acp_thread::{
     AcpThread, AcpThreadHandle, AgentConnection, AgentId as ThreadAgentId, AgentModelId,
     ElicitationEntryId, ElicitationStoreEvent, SelectedPermissionOutcome, TerminalAuthCommand,
@@ -4053,11 +4053,8 @@ pub fn icon_data_url(agent: &atlas_agent_store::RegistryAgent) -> Option<String>
 
 /// One auth method, as the frontend reads it.
 ///
-/// Moved from `atlas-acp/src/driver.rs`, still built by reading
-/// the method's SERIALIZED form rather than matching the typed enum: the
-/// `Terminal` / `EnvVar` variants are unstable-gated, and without the feature a
-/// wire-level `type` silently deserializes as `Agent` with its extra fields
-/// dropped. Reading the raw object is immune to that.
+/// Built from the method's serialized form, so a field reads the same whichever
+/// variant carries it.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthMethodWire {
@@ -4115,6 +4112,7 @@ impl AuthMethodWire {
         let obj = value.as_object()?;
         let id = obj.get("id")?.as_str()?.to_string();
         let meta = obj.get("_meta").and_then(|m| m.as_object());
+        let env_var = env_var_fields(method);
         let terminal = meta
             .and_then(|m| m.get("terminal-auth"))
             .and_then(|t| t.as_object());
@@ -4129,12 +4127,15 @@ impl AuthMethodWire {
                 .and_then(|d| d.as_str())
                 .map(str::to_string),
             kind: auth_kind_token(method).to_string(),
-            env_vars: obj
-                .get("vars")
+            env_vars: env_var
+                .and_then(|e| e.get("vars"))
                 .and_then(|v| v.as_array())
                 .map(|arr| arr.iter().filter_map(parse_env_var).collect())
                 .unwrap_or_default(),
-            link: obj.get("link").and_then(|l| l.as_str()).map(str::to_string),
+            link: env_var
+                .and_then(|e| e.get("link"))
+                .and_then(|l| l.as_str())
+                .map(str::to_string),
             args: obj
                 .get("args")
                 .and_then(|a| a.as_array())
@@ -4239,20 +4240,19 @@ fn parse_env_var(v: &serde_json::Value) -> Option<AuthEnvVar> {
 
 /// The wire token for an auth method's kind (`agent` | `env_var` | `terminal`).
 ///
-/// Read off the serialized form rather than matched on the enum: the typed
-/// variants are unstable-gated, and without the feature a `terminal` method
-/// deserializes as `agent` with its extra fields dropped.
+/// The schema has no `env_var` type any more; the connection keeps such a
+/// method's fields where [`env_var_fields`] finds them.
 fn auth_kind_token(method: &acp::AuthMethod) -> &'static str {
-    match serde_json::to_value(method)
-        .ok()
-        .as_ref()
-        .and_then(|v| v.get("type"))
-        .and_then(|t| t.as_str())
-    {
-        Some("env_var") => "env_var",
-        Some("terminal") => "terminal",
+    match method {
+        acp::AuthMethod::Terminal(_) => "terminal",
+        _ if env_var_fields(method).is_some() => "env_var",
         _ => "agent",
     }
+}
+
+/// `vars` and `link` of an `env_var` method, as the agent sent them.
+fn env_var_fields(method: &acp::AuthMethod) -> Option<&serde_json::Value> {
+    method.meta()?.get(atlas_agent_servers::ENV_VAR_AUTH_META)
 }
 
 /// The kind of a permission option the thread is currently offering.
@@ -4539,8 +4539,8 @@ mod tests {
     #[test]
     fn only_the_newest_branch_probe_for_a_session_may_write() {
         let mut probes = super::BranchProbes::default();
-        let a = agent_client_protocol::schema::v1::SessionId::new("a");
-        let b = agent_client_protocol::schema::v1::SessionId::new("b");
+        let a = agent_client_protocol::v1::schema::SessionId::new("a");
+        let b = agent_client_protocol::v1::schema::SessionId::new("b");
 
         let first = probes.start(&a);
         let second = probes.start(&a);

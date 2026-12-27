@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
-use agent_client_protocol::schema::v1 as acp;
+use agent_client_protocol::v1::schema as acp;
 use atlas_agent_servers::{SessionMcpOffer, SessionMcpRequest, SessionMcpServers};
 use atlas_memory::record::{Embedder, Embedding, Entry, EntryKind, NewEntry};
 use parking_lot::Mutex;

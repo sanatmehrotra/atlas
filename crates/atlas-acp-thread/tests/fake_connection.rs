@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use agent_client_protocol::schema::v1 as acp;
+use agent_client_protocol::v1::schema as acp;
 use atlas_acp_thread::test_support::{FakeCall, FakeConnection};
 use atlas_acp_thread::AgentConnection;
 use futures::FutureExt;

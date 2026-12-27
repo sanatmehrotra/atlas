@@ -35,7 +35,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_client_protocol::schema::v1 as acp;
+use agent_client_protocol::v1::schema as acp;
 use atlas_acp_thread::prompt::{ImageAttachment, PastedText, ResourceLinkSpec};
 use atlas_agent_store::{
     AgentRegistryStore, AgentServerStore, InheritedProjectEnvironment, NodeRuntime, ReqwestClient,
@@ -3460,7 +3460,7 @@ mod snooze_waker_tests {
     use std::path::PathBuf;
     use std::time::Duration as StdDuration;
 
-    use agent_client_protocol::schema::v1 as acp;
+    use agent_client_protocol::v1::schema as acp;
     use atlas_thread_metadata::{PathList, ThreadId, ThreadMetadata, ThreadMetadataStore};
     use chrono::{Duration, Utc};
 

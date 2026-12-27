@@ -32,8 +32,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use agent_client_protocol::schema::v1 as acp;
-use agent_client_protocol::{JsonRpcResponse, Responder};
+use agent_client_protocol::v1::schema as acp;
+use agent_client_protocol::v1::Responder;
+use agent_client_protocol::JsonRpcResponse;
 use atlas_acp_thread::{
     AcpThread, AcpThreadHandle, AuthorizationKind, ElicitationStoreHandle, PermissionOptions,
     RequestPermissionOutcome, TerminalProviderEvent,
@@ -242,7 +243,8 @@ pub fn spawn_dispatch_queue(ctx: ClientContext) -> DispatchTx {
     tx
 }
 
-fn respond_err<T: JsonRpcResponse>(responder: Responder<T>, err: acp::Error) {
+fn respond_err<T: JsonRpcResponse>(responder: Responder<T>, err: impl Into<acp::Error>) {
+    let err = err.into();
     // Log what we actually returned. Without this an agent hitting an error
     // path sees only the generic wire error and the client side has no trace of
     // why.
@@ -250,7 +252,7 @@ fn respond_err<T: JsonRpcResponse>(responder: Responder<T>, err: acp::Error) {
         method = responder.method(),
         "responding to ACP request with error: {err:?}"
     );
-    let _ = responder.respond_with_error(err);
+    let _ = responder.respond_with_error(err.into());
 }
 
 fn respond_result<T: JsonRpcResponse>(responder: Responder<T>, result: Result<T, acp::Error>) {
@@ -555,9 +557,12 @@ pub fn handle_read_text_file(
                 tokio::task::spawn_blocking(move || read_text_file(&path, line, limit, &roots))
                     .await
                     .unwrap_or_else(|err| Err(anyhow::anyhow!("read task panicked: {err}")))
-                    .map_err(|err| acp::Error::internal_error().data(err.to_string()))
+                    .map_err(|err| {
+                        agent_client_protocol::Error::internal_error().data(err.to_string())
+                    })
             })
-            .await;
+            .await
+            .map_err(acp::Error::from);
 
         respond_result(responder, result.map(acp::ReadTextFileResponse::new));
     });
@@ -1684,7 +1689,8 @@ pub fn handle_wait_for_terminal_exit(
                     inner.wait_for_exit().await,
                 ))
             })
-            .await;
+            .await
+            .map_err(acp::Error::from);
 
         respond_result(responder, result.map(acp::WaitForTerminalExitResponse::new));
     });
