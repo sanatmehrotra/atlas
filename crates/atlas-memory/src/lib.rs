@@ -223,6 +223,12 @@ impl MemoryEngine {
         self.corpus().evict(doc_id)
     }
 
+    /// Remove every document whose id starts with `prefix`, immediately.
+    /// Returns how many there were.
+    pub fn evict_prefix(&self, prefix: &str) -> anyhow::Result<usize> {
+        self.corpus().evict_prefix(prefix)
+    }
+
     /// Kept for callers of the file-based index: every write is transactional
     /// now, so there is nothing left to flush.
     pub fn persist(&self) -> anyhow::Result<()> {
@@ -533,6 +539,10 @@ mod index_corpus_tests {
             engine.corpus().doc("shared:fact:44").is_some(),
             "the neighbour is untouched"
         );
+        engine
+            .add_embedded(&[(doc("note:shared:x", "a note", "h_note"), axis(3))])
+            .unwrap();
+        assert_eq!(engine.evict_prefix("gone:").unwrap(), 0);
 
         // And it stays gone, rather than coming back from disk on reopen.
         drop(engine);

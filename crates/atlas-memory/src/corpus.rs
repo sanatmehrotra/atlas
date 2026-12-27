@@ -92,6 +92,8 @@ fn open_db(dir: &Path) -> Result<Connection> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    // A forgotten document's text is overwritten, not left in a free page.
+    conn.pragma_update(None, "secure_delete", "ON")?;
     conn.execute_batch(&format!(
         "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS docs (
@@ -628,6 +630,19 @@ impl CorpusIndex {
         }
         self.evicted.insert(id.to_string());
         Ok(existed)
+    }
+
+    /// Remove every doc whose id starts with `prefix`. Returns how many went.
+    pub fn evict_prefix(&mut self, prefix: &str) -> Result<usize> {
+        let ids: Vec<String> = self
+            .conn()
+            .prepare("SELECT id FROM docs WHERE substr(id, 1, ?2) = ?1")?
+            .query_map(params![prefix, prefix.chars().count() as i64], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for id in &ids {
+            self.evict(id)?;
+        }
+        Ok(ids.len())
     }
 
     /// Point the index at another model: its own vector file, the same docs

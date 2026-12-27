@@ -648,6 +648,33 @@ pub struct Remembered {
     pub displaced: Option<i64>,
 }
 
+/// Whether opening failed for a reason outside the database file: a lock, the
+/// disk, a permission. Anything else is read as damage to the file.
+fn is_environmental(e: &anyhow::Error) -> bool {
+    use rusqlite::ErrorCode;
+    e.chain().any(|cause| {
+        if cause.is::<std::io::Error>() {
+            return true;
+        }
+        matches!(
+            cause
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(rusqlite::Error::sqlite_error_code),
+            Some(
+                ErrorCode::DatabaseBusy
+                    | ErrorCode::DatabaseLocked
+                    | ErrorCode::DiskFull
+                    | ErrorCode::CannotOpen
+                    | ErrorCode::PermissionDenied
+                    | ErrorCode::ReadOnly
+                    | ErrorCode::SystemIoFailure
+                    | ErrorCode::OutOfMemory
+                    | ErrorCode::OperationInterrupted
+            )
+        )
+    })
+}
+
 // ── Scope registry ───────────────────────────────────────────────────────────
 
 fn registry() -> &'static Mutex<HashMap<PathBuf, Arc<RecordStore>>> {
@@ -730,9 +757,15 @@ impl RecordStore {
     /// `-wal`/`-shm`), the daily snapshot (or an empty store) takes its place,
     /// and a `restored.json` marker tells the app once
     /// ([`restored_marker`](Self::restored_marker)). Quarantined files are kept.
+    ///
+    /// Only damage does that. A lock another process holds, a full disk or a
+    /// missing permission says nothing about the file, and swapping in a
+    /// snapshot would lose what was written since: those are returned, and
+    /// the next open tries again.
     pub fn open(root: &Path) -> Result<Self> {
         match Self::open_checked(root) {
             Ok(store) => Ok(store),
+            Err(e) if is_environmental(&e) => Err(e),
             Err(e) => {
                 let dir = memory_dir(root);
                 let now = std::time::SystemTime::now()
@@ -2182,8 +2215,12 @@ impl RecordStore {
     /// Wipe the scope's shared memory: events, entries and sessions. The log's
     /// sequence starts again at 1. Migration markers stay, so a cleared scope
     /// is not refilled from legacy files.
+    ///
+    /// The copies go too: the daily snapshot, which a later damaged open
+    /// would bring the wiped memory back from, and quarantined databases.
     pub fn clear(&self) -> Result<()> {
         let mut conn = self.conn();
+        conn.pragma_update(None, "secure_delete", "ON")?;
         let tx = conn.transaction()?;
         tx.execute_batch(
             "DELETE FROM events; DELETE FROM entries; DELETE FROM sessions; \
@@ -2193,7 +2230,10 @@ impl RecordStore {
              DELETE FROM dream_proposals; DELETE FROM dream_attempt;",
         )?;
         tx.commit()?;
+        conn.pragma_update(None, "secure_delete", "OFF")?;
+        rewrite_file(&conn);
         *self.vectors() = None;
+        remove_copies(&self.root);
         Ok(())
     }
 }
@@ -2671,22 +2711,49 @@ impl RecordStore {
         conn.pragma_update(None, "secure_delete", "OFF")?;
         let erased = erased?;
         if erased {
-            let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+            rewrite_file(&conn);
             // The daily snapshot still holds the entry, and an open that
             // finds the database damaged would restore it from there. The
             // next health pass takes a fresh one.
-            let snapshot = memory_dir(&self.root).join(crate::health::SNAPSHOT_FILE);
-            if let Err(e) = std::fs::remove_file(&snapshot) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    tracing::warn!(
-                        target: "atlas::memory",
-                        "purged, but the snapshot at {} was not removed: {e}",
-                        snapshot.display()
-                    );
-                }
-            }
+            remove_copies(&self.root);
         }
         Ok(erased)
+    }
+}
+
+/// Write the database file anew, without its free space. Secure delete only
+/// blanks what is deleted while it is on; an earlier forget or edit left its
+/// text in pages SQLite had already freed.
+fn rewrite_file(conn: &Connection) {
+    if let Err(e) = conn.execute_batch("VACUUM") {
+        tracing::warn!(target: "atlas::memory", "erased, but the file was not rewritten: {e}");
+    }
+    let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+}
+
+/// Delete every other copy of the database under `root`: the daily snapshot
+/// (and one half-written) and the damaged databases an open set aside. They
+/// hold whatever the record held, erased text included.
+fn remove_copies(root: &Path) {
+    let dir = memory_dir(root);
+    let Ok(files) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for file in files.flatten() {
+        let name = file.file_name();
+        let name = name.to_string_lossy();
+        let copy = name.starts_with(crate::health::SNAPSHOT_FILE)
+            || (name.starts_with(DB_FILE) && name.contains(".corrupt-"));
+        if !copy {
+            continue;
+        }
+        if let Err(e) = std::fs::remove_file(file.path()) {
+            tracing::warn!(
+                target: "atlas::memory",
+                "erased from the record, but {} was not removed: {e}",
+                file.path().display()
+            );
+        }
     }
 }
 
