@@ -5,11 +5,11 @@
 //! record, so every agent that takes the server reaches the long-term index
 //! through one tool (ADR-0010: nothing is pushed per turn any more).
 //!
-//! Retrieval runs through the fused `MemoryEngine` (HNSW + graph) using the
+//! Retrieval runs through the fused `MemoryEngine` (HNSW + BM25) using the
 //! single app-wide MiniLM provider held by [`MemoryRegistry`] — the same
-//! instance the indexer, graph, query and chat share, so the model is never
-//! re-loaded here. **Strictly best-effort**: a missing model, an unbuilt
-//! index, or any error is a silent empty result, and the whole call is
+//! instance the indexer, graph and query share, so the model is never
+//! re-loaded here. Without the model, keywords alone answer. **Best-effort**:
+//! an unbuilt index or any error is an empty result, and the whole call is
 //! time-bounded so it can never stall a tool call.
 
 use std::sync::Arc;
@@ -34,11 +34,11 @@ pub struct RetrievedDoc {
 }
 
 /// Retrieve up to `top_k` index docs relevant to `query`, via the fused
-/// `MemoryEngine`: HNSW (embedding, primary) + graph (down-weighted),
+/// `MemoryEngine`: HNSW (embedding) + BM25 (keywords),
 /// RRF-fused and Jaccard-deduped behind the engine. The memory tool server's
 /// `memory_search` is its consumer, so it improves every agent.
 ///
-/// Empty on any failure (no model, no engine, timeout) — callers treat empty as
+/// Empty on any failure (no engine, timeout) — callers treat empty as
 /// "skip". Time-bounded so it can never stall a tool call.
 pub async fn retrieve(
     app: &AppHandle,
@@ -74,16 +74,14 @@ async fn retrieve_engine(
         return Vec::new();
     }
     let registry = app.state::<Arc<MemoryRegistry>>();
-    // Shared on-device provider (loaded once, reused by the indexer). Absent until
-    // the MiniLM model is downloaded → nothing to retrieve, skip silently.
-    let Some(provider) = registry.provider(app).await else {
-        return Vec::new();
-    };
+    // Shared on-device provider (loaded once, reused by the indexer). Absent
+    // until the model is downloaded: the words of the documents still answer.
+    let provider = registry.provider(app).await;
     let Ok(engine) = registry.inner().engine_for_async(project_path).await else {
         return Vec::new();
     };
     engine
-        .retrieve(query, top_k, &provider)
+        .retrieve(query, top_k, provider.as_deref())
         .await
         .into_iter()
         .map(|d| RetrievedDoc {

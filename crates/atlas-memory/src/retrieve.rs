@@ -109,25 +109,40 @@ impl MemoryEngine {
     /// Retrieval over the HNSW, with global memory blended in when local is
     /// sparse. Returns up to `limit` deduped [`RetrievedDoc`]s, embedding-floored.
     /// Empty on a trivial query or when nothing clears the cosine floor.
+    ///
+    /// Keywords alone answer when there is no `provider` (the model is not
+    /// downloaded), and while the index is still on another model: vectors of
+    /// two models are not comparable, even at the same dimension.
     pub async fn retrieve(
-        &self,
+        self: &std::sync::Arc<Self>,
         query: &str,
         limit: usize,
-        provider: &MiniLmProvider,
+        provider: Option<&MiniLmProvider>,
     ) -> Vec<RetrievedDoc> {
         // Also checked by `retrieve_with_vector`; here it spares the model call.
         if query.trim().len() < 4 || limit == 0 {
             return Vec::new();
         }
 
-        let qvec = match embed_query(query, provider).await {
-            Ok(v) => v,
-            Err(e) => {
+        let qvec = match provider.filter(|p| self.index_params_match(p)) {
+            Some(provider) => embed_query(query, provider).await.unwrap_or_else(|e| {
                 tracing::debug!(target: "atlas_memory::retrieve", "embedding recall failed: {e}");
                 None
-            }
+            }),
+            None => None,
         };
-        self.retrieve_with_vector(query, qvec.as_deref(), limit, &crate::global::global_dir())
+        // Ranking reads thousands of vectors and rows: off the async runtime.
+        let (engine, query) = (self.clone(), query.to_string());
+        tokio::task::spawn_blocking(move || {
+            engine.retrieve_with_vector(
+                &query,
+                qvec.as_deref(),
+                limit,
+                &crate::global::global_dir(),
+            )
+        })
+        .await
+        .unwrap_or_default()
     }
 
     /// [`retrieve`](Self::retrieve) once the query is embedded (`None` when it

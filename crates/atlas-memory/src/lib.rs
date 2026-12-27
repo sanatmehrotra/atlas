@@ -303,6 +303,27 @@ impl MemoryEngine {
         .await?
     }
 
+    /// Index the words of `docs` (the whole corpus) with no model: BM25 finds
+    /// them, and the first [`index_corpus`](Self::index_corpus) embeds them.
+    pub async fn index_words(&self, docs: &[CorpusDoc]) -> anyhow::Result<IndexStats> {
+        let corpus = self.corpus.clone();
+        let docs = docs.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let mut corpus = corpus
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let plan = corpus.plan_words(&docs)?;
+            if plan.upsert.is_empty() && plan.delete.is_empty() {
+                return Ok(IndexStats {
+                    unchanged: plan.unchanged,
+                    ..IndexStats::default()
+                });
+            }
+            corpus.apply(&plan, &docs, &std::collections::HashMap::new())
+        })
+        .await?
+    }
+
     /// The cached vector for `id` while its indexed content still hashes to
     /// `content_hash`; `None` when the doc is unindexed or its content changed.
     /// Lets Memory ▸ Graph and the Policy view reuse the index instead of
@@ -641,6 +662,33 @@ mod index_corpus_tests {
         let engine = engine_with_two(&root);
         let got = engine.retrieve_with_vector("deploys body", None, 5, &root.join("no-global"));
         assert_eq!(got[0].id, "note:b");
+    }
+
+    /// Without the model, documents are still found by their words, and the
+    /// model's first pass knows it has yet to embed them.
+    #[tokio::test]
+    async fn docs_are_searchable_by_word_before_any_model_is_downloaded() {
+        let (_tmp, root) = tmp_root("words");
+        let engine = std::sync::Arc::new(MemoryEngine::open(root));
+        let docs = vec![
+            doc("note:a", "Alpha\n\nalpha body about tokens", "h_a"),
+            doc("note:b", "Beta\n\nbeta body about deploys", "h_b"),
+        ];
+        let first = engine.index_words(&docs).await.unwrap();
+        assert_eq!((first.added, first.unchanged), (2, 0));
+        let again = engine.index_words(&docs).await.unwrap();
+        assert_eq!((again.added, again.updated, again.unchanged), (0, 0, 2));
+
+        let got = engine.retrieve("deploys body", 5, None).await;
+        assert_eq!(got[0].id, "note:b");
+
+        let plan = engine.corpus().plan(&docs).unwrap();
+        assert_eq!(plan.need_embed.len(), 2, "the model still embeds them");
+
+        // A doc gone from the corpus goes from the words too.
+        assert_eq!(engine.index_words(&docs[..1]).await.unwrap().deleted, 1);
+        let got = engine.retrieve("deploys body", 5, None).await;
+        assert!(got.iter().all(|d| d.id != "note:b"));
     }
 
     /// Full `index_corpus` against a real MiniLM model. Ignored by default; run

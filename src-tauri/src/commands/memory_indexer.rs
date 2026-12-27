@@ -541,15 +541,10 @@ impl Lanes {
 async fn handle(app: &AppHandle, registry: &MemoryRegistry, job: Job) {
     match job {
         Job::IndexCorpus { cwd } => {
-            // Shared provider — loaded once, reused by retrieve too.
-            let Some(prov) = registry.provider(app).await else {
-                tracing::warn!(
-                    target: "atlas::memory_indexer",
-                    "IndexCorpus {cwd}: MiniLM model not downloaded; skipping"
-                );
-                return;
-            };
-            if let Err(e) = index_one(registry, &cwd, &prov).await {
+            // Shared provider — loaded once, reused by retrieve too. Without
+            // it the pass indexes words alone.
+            let prov = registry.provider(app).await;
+            if let Err(e) = index_one(registry, &cwd, prov.as_deref()).await {
                 tracing::warn!(target: "atlas::memory_indexer", "IndexCorpus {cwd} failed: {e}");
             }
             // The health pass scans at open; a long-running app scans again
@@ -772,12 +767,13 @@ pub fn memory_health_status(
     registry.health_status(&project_path)
 }
 
-/// Gather the corpus for `cwd` and diff+embed it into that project's engine. Reuses `agent_memory::collect_corpus` so the
+/// Gather the corpus for `cwd` and diff+embed it into that project's engine;
+/// with no `provider` (the model is not downloaded) only its words. Reuses `agent_memory::collect_corpus` so the
 /// indexer sees exactly what the old build path saw.
 async fn index_one(
     registry: &MemoryRegistry,
     cwd: &str,
-    provider: &MiniLmProvider,
+    provider: Option<&MiniLmProvider>,
 ) -> Result<(), String> {
     // Get-only: a job that outlived its project's close is a skip, not a
     // resurrection (engine_for here would re-open the engine AND restart the
@@ -788,6 +784,16 @@ async fn index_one(
     };
     let corpus = collect_corpus(cwd).await;
     let docs: Vec<CorpusDoc> = corpus.iter().map(to_corpus_doc).collect();
+
+    let Some(provider) = provider else {
+        let stats = engine.index_words(&docs).await.map_err(|e| e.to_string())?;
+        tracing::info!(
+            target: "atlas::memory_indexer",
+            "indexed the words of {cwd} (no embedding model): +{} ~{} -{} ={}",
+            stats.added, stats.updated, stats.deleted, stats.unchanged
+        );
+        return Ok(());
+    };
 
     // If the selected embedding model changed since this project was last indexed
     // (different model id or dim), wipe + rebuild — old vectors live in a different

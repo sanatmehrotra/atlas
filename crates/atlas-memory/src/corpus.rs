@@ -325,6 +325,29 @@ impl CorpusIndex {
         Ok(true)
     }
 
+    /// What indexing the words of `docs` (the whole corpus) must do when no
+    /// model is loaded: only content decides. A doc written this way has no
+    /// cached vector, so the first pass with a model ([`plan`](Self::plan))
+    /// embeds it.
+    pub fn plan_words(&mut self, docs: &[CorpusDoc]) -> Result<Plan> {
+        let mut plan = self.plan(docs)?;
+        let stored: HashMap<String, String> = self
+            .conn()
+            .prepare("SELECT id, content_hash FROM docs")?
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let hashes: HashMap<&str, &str> = docs
+            .iter()
+            .map(|d| (d.id.as_str(), d.content_hash.as_str()))
+            .collect();
+        let before = plan.upsert.len();
+        plan.upsert
+            .retain(|id| stored.get(id).map(String::as_str) != hashes.get(id.as_str()).copied());
+        plan.unchanged += before - plan.upsert.len();
+        plan.need_embed.clear();
+        Ok(plan)
+    }
+
     /// What indexing `docs` (the whole corpus) must do.
     pub fn plan(&mut self, docs: &[CorpusDoc]) -> Result<Plan> {
         self.evicted.clear();

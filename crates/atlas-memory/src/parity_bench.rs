@@ -114,10 +114,10 @@ fn retrieve_signature_has_no_agent_parameter() {
     use std::pin::Pin;
 
     type RetrieveFn = for<'a> fn(
-        &'a MemoryEngine,
+        &'a std::sync::Arc<MemoryEngine>,
         &'a str,
         usize,
-        &'a MiniLmProvider,
+        Option<&'a MiniLmProvider>,
     )
         -> Pin<Box<dyn Future<Output = Vec<RetrievedDoc>> + Send + 'a>>;
 
@@ -148,7 +148,7 @@ fn retrieve_is_agent_agnostic_and_well_formed_when_model_available() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
 
-    let engine = MemoryEngine::open(root);
+    let engine = Arc::new(MemoryEngine::open(root));
     // Indexed text is `title\n\nbody` (`docstore::split_embedded`); a doc
     // with no body is returned with empty `text`, by design.
     let corpus = vec![
@@ -178,8 +178,8 @@ fn retrieve_is_agent_agnostic_and_well_formed_when_model_available() {
 
     let query = "how does authentication work in this project";
     // Two retrievals standing in for two different agents on the same project/query.
-    let as_claude = rt.block_on(engine.retrieve(query, 6, &provider));
-    let as_codex = rt.block_on(engine.retrieve(query, 6, &provider));
+    let as_claude = rt.block_on(engine.retrieve(query, 6, Some(&provider)));
+    let as_codex = rt.block_on(engine.retrieve(query, 6, Some(&provider)));
 
     assert!(!as_claude.is_empty(), "expected at least one grounded hit");
     assert_eq!(
