@@ -1054,7 +1054,7 @@ impl super::agent_host::SessionLifecycle for SharingGatedLifecycle {
         if let Some(sleep_watch) = &self.sleep_watch {
             sleep_watch.session_ended(session_id);
         }
-        self.clocks.forget(session_id);
+        self.clocks.forget(agent, session_id);
         self.queue(LifecycleWrite::Ended {
             session_id: session_id.to_string(),
             agent: agent.to_string(),
@@ -1355,16 +1355,6 @@ pub fn install_manager(app: &AppHandle) {
             let app = bootstrap_app.clone();
             Box::pin(async move { build_bootstrap(&app, &cwd, &session_id).await })
         });
-        // Cited code is checked against the file on disk.
-        let check: super::memory_server::CitationCheck = Arc::new(
-            move |root: &std::path::Path, cites: &[atlas_memory::citation::Citation]| {
-                static CACHE: std::sync::OnceLock<atlas_memory::citation::ValidationCache> =
-                    std::sync::OnceLock::new();
-                let cache = CACHE.get_or_init(Default::default);
-                let resolver = atlas_memory::citation::FileResolver::new(root);
-                cites.iter().map(|c| cache.check(c, &resolver)).collect()
-            },
-        );
         let memory_tools = super::memory_server::MemoryTools::new(
             memory.inner().clone(),
             gate,
@@ -1380,7 +1370,6 @@ pub fn install_manager(app: &AppHandle) {
                         .try_state::<Arc<super::agent_transcript::TranscriptState>>()
                         .map(|t| t.config_dir().to_path_buf()),
                 },
-                check: Some(check),
             },
         );
         // In the order a session's entries are offered.

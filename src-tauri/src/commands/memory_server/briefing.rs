@@ -63,34 +63,39 @@ pub(super) const DURABLE_KINDS: [EntryKind; 4] = [
 // ── Clocks ───────────────────────────────────────────────────────────────────
 
 /// Each session's "last looked" clock: the newest `updated_at` it has seen
-/// through `memory_briefing` or `memory_changes`. Keyed by session id.
+/// through `memory_briefing` or `memory_changes`. Keyed by agent and session
+/// id: agents mint their own ids, and two agents can mint the same one.
 ///
 /// Deliberately still only the clock (ADR-0010 defines it as exactly that).
 /// Whether a session read memory *at all* is a different question with a
 /// different answer, and lives in [`SessionReads`].
 #[derive(Default)]
-pub struct SessionClocks(Mutex<HashMap<String, i64>>);
+pub struct SessionClocks(Mutex<HashMap<(String, String), i64>>);
 
 impl SessionClocks {
     /// When `session_id` last looked; `None` before its first briefing or
     /// changes call.
-    pub fn last_look(&self, session_id: &str) -> Option<i64> {
-        self.0.lock().get(session_id).copied()
+    pub fn last_look(&self, agent: &str, session_id: &str) -> Option<i64> {
+        self.0.lock().get(&key(agent, session_id)).copied()
     }
 
     /// Record that `session_id` has now seen everything up to `at`. Monotonic.
-    pub fn looked(&self, session_id: &str, at: i64) {
+    pub fn looked(&self, agent: &str, session_id: &str, at: i64) {
         let mut clocks = self.0.lock();
-        let clock = clocks.entry(session_id.to_string()).or_insert(at);
+        let clock = clocks.entry(key(agent, session_id)).or_insert(at);
         if at > *clock {
             *clock = at;
         }
     }
 
     /// Drop `session_id`'s clock (its session ended).
-    pub fn forget(&self, session_id: &str) {
-        self.0.lock().remove(session_id);
+    pub fn forget(&self, agent: &str, session_id: &str) {
+        self.0.lock().remove(&key(agent, session_id));
     }
+}
+
+fn key(agent: &str, session_id: &str) -> (String, String) {
+    (agent.to_string(), session_id.to_string())
 }
 
 /// Which sessions have read shared memory.

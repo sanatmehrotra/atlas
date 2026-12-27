@@ -965,7 +965,11 @@ async fn a_search_counts_as_consulting_memory_even_though_it_moves_no_clock() {
     assert!(!err);
 
     assert!(reads.has_read("s1"), "a search is a read");
-    assert_eq!(clocks.last_look("s1"), None, "but it is not a briefing");
+    assert_eq!(
+        clocks.last_look("atlas-agent", "s1"),
+        None,
+        "but it is not a briefing"
+    );
 
     client.cancel().await.ok();
     let _ = std::fs::remove_dir_all(&project);
@@ -1199,12 +1203,17 @@ fn caps_are_respected_per_kind() {
 #[test]
 fn a_session_clock_is_monotonic_and_forgotten_at_session_end() {
     let clocks = SessionClocks::default();
-    assert_eq!(clocks.last_look("s1"), None);
-    clocks.looked("s1", 10);
-    clocks.looked("s1", 5);
-    assert_eq!(clocks.last_look("s1"), Some(10));
-    clocks.forget("s1");
-    assert_eq!(clocks.last_look("s1"), None);
+    assert_eq!(clocks.last_look("claude-acp", "s1"), None);
+    clocks.looked("claude-acp", "s1", 10);
+    clocks.looked("claude-acp", "s1", 5);
+    assert_eq!(clocks.last_look("claude-acp", "s1"), Some(10));
+    assert_eq!(
+        clocks.last_look("codex", "s1"),
+        None,
+        "another agent's session of the same id has its own clock"
+    );
+    clocks.forget("claude-acp", "s1");
+    assert_eq!(clocks.last_look("claude-acp", "s1"), None);
 }
 
 // ── Handing the server to sessions ───────────────────────────────────────────
@@ -2401,7 +2410,7 @@ async fn a_waiting_changes_call_ends_with_its_session() {
         call(&client, "memory_changes", json!({"wait_seconds": 25})),
         async {
             tokio::time::sleep(std::time::Duration::from_millis(800)).await;
-            clocks.forget("s1");
+            clocks.forget("codex", "s1");
         }
     );
     assert!(

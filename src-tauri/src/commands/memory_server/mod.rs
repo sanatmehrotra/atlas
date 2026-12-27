@@ -34,8 +34,8 @@ mod tools;
 pub use briefing::{SessionClocks, SessionReads};
 #[allow(unused_imports)]
 pub use tools::{
-    tenant, Bootstrap, BootstrapSource, CitationCheck, IndexDoc, IndexEvict, IndexSearch,
-    MemoryTools, INSTRUCTIONS,
+    tenant, Bootstrap, BootstrapSource, IndexDoc, IndexEvict, IndexSearch, MemoryTools,
+    INSTRUCTIONS,
 };
 
 /// Where the service is mounted on the tool-server listener.
@@ -65,9 +65,6 @@ pub struct Sources {
     /// resolved to its title and commits. The default reads the launch
     /// directory and the repository's worktrees.
     pub capture: crate::commands::memory_capture::CaptureReader,
-    /// Checks a memory's code citations (M3). Without it the cited files are
-    /// read directly, with no symbol lookup for moved code.
-    pub check: Option<CitationCheck>,
 }
 
 /// The memory tenant over an empty record with no sources, for the tests of

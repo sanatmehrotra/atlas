@@ -159,12 +159,6 @@ pub struct Bootstrap {
 pub type BootstrapSource =
     Arc<dyn Fn(String, String) -> BoxFuture<'static, Bootstrap> + Send + Sync>;
 
-/// `(scope root, citations) -> each one's validity and the citation as found
-/// now`. Blocking: called from record work already off the async runtime.
-/// The app resolves through the code index; without one, the files are read.
-pub type CitationCheck =
-    Arc<dyn Fn(&std::path::Path, &[Citation]) -> Vec<(Validity, Citation)> + Send + Sync>;
-
 // ── Specs ────────────────────────────────────────────────────────────────────
 
 /// The spellings of every kind, or of the durable ones.
@@ -532,7 +526,7 @@ fn with_changed_since(result: CallToolResult, pending: usize) -> CallToolResult 
 /// of. The user does, in Memory ▸ Review. `None` when it may go ahead.
 fn settled_by_the_user(grant: &Grant, id: i64) -> Option<CallToolResult> {
     let store = shared_memory::store_for(&grant.cwd).ok()?;
-    let links = store.links(atlas_memory::record::LINK_CONTRADICTS).ok()?;
+    let links = store.open_conflicts().ok()?;
     let own = links.iter().find_map(|&(a, b)| {
         let other = if a == id {
             b
@@ -599,8 +593,8 @@ fn entries_json(sources: &Sources, cwd: &str, entries: &[Entry]) -> Value {
 
 // ── Evidence (M3, ADR-0018) ──────────────────────────────────────────────────
 
-/// The citation results reused across reads when no check is installed.
-fn default_cache() -> &'static atlas_memory::citation::ValidationCache {
+/// The citation results reused across reads.
+fn validity_cache() -> &'static atlas_memory::citation::ValidationCache {
     static CACHE: std::sync::OnceLock<atlas_memory::citation::ValidationCache> =
         std::sync::OnceLock::new();
     CACHE.get_or_init(Default::default)
@@ -611,21 +605,19 @@ fn check_entries(sources: &Sources, cwd: &str, entries: &[Entry]) -> Checked {
     let Ok(store) = shared_memory::store_for(cwd) else {
         return Checked::default();
     };
-    let root = store.root().to_path_buf();
     let mut out = Checked::default();
+    // A memory written in a linked worktree cites that worktree's file.
+    let files =
+        atlas_memory::citation::FileResolver::with_worktrees(store.root(), store.scope_dirs());
     for e in entries {
-        let cites = e.citations();
-        if cites.is_empty() {
+        let results: Vec<(Validity, Citation)> = e
+            .citations()
+            .iter()
+            .map(|c| validity_cache().check(c, &files))
+            .collect();
+        if results.is_empty() {
             continue;
         }
-        let results: Vec<(Validity, Citation)> = match &sources.check {
-            Some(check) => check(root.as_path(), cites.as_slice()),
-            None => {
-                let r =
-                    atlas_memory::citation::FileResolver::with_worktrees(&root, store.scope_dirs());
-                cites.iter().map(|c| default_cache().check(c, &r)).collect()
-            }
-        };
         let each: Vec<Validity> = results.iter().map(|(v, _)| *v).collect();
         if let Some(v) = atlas_memory::citation::overall(&each) {
             out.cites
@@ -633,16 +625,12 @@ fn check_entries(sources: &Sources, cwd: &str, entries: &[Entry]) -> Checked {
         }
     }
     out.work = work_checks(&sources.capture, &store, cwd, entries);
-    for e in entries {
-        let others: Vec<i64> = store
-            .links_of(e.id)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|(_, rel)| rel == atlas_memory::record::LINK_CONTRADICTS)
-            .map(|(other, _)| other)
-            .collect();
-        if !others.is_empty() {
-            out.conflicts.insert(e.id, others);
+    let shown: std::collections::HashSet<i64> = entries.iter().map(|e| e.id).collect();
+    for (a, b) in store.open_conflicts().unwrap_or_default() {
+        for (id, other) in [(a, b), (b, a)] {
+            if shown.contains(&id) {
+                out.conflicts.entry(id).or_default().push(other);
+            }
         }
     }
     out
@@ -903,7 +891,7 @@ impl MemoryTools {
 
     async fn dispatch(&self, grant: Grant, request: CallToolRequestParams) -> CallToolResult {
         let name = request.name.to_string();
-        let session = grant.session_id.clone();
+        let (agent, session) = (grant.agent.clone(), grant.session_id.clone());
         let cwd = grant.cwd.clone();
         let result = self.dispatch_tool(grant, request).await;
         // The briefing and the changes call are how a session looks; every
@@ -913,7 +901,7 @@ impl MemoryTools {
         if matches!(name.as_str(), "memory_briefing" | "memory_changes") {
             return result;
         }
-        let Some(since) = self.clocks.last_look(&session) else {
+        let Some(since) = self.clocks.last_look(&agent, &session) else {
             return result;
         };
         let pending = run_blocking(move || pending_changes(&cwd, since, &session))
@@ -1032,13 +1020,14 @@ impl MemoryTools {
             Ok(Some(note)) => capped_handoff(&note, HANDOFF_MAX_BYTES),
             _ => Value::Null,
         };
-        self.clocks.looked(&grant.session_id, briefing.synced_to);
+        self.clocks
+            .looked(&grant.agent, &grant.session_id, briefing.synced_to);
         ok_json(value)
     }
 
     /// `memory_changes`: what other sessions wrote since this one last looked.
     async fn changes(&self, grant: Grant, wait_secs: u64) -> CallToolResult {
-        let looked = self.clocks.last_look(&grant.session_id);
+        let looked = self.clocks.last_look(&grant.agent, &grant.session_id);
         let since = looked.unwrap_or(0);
         // Waiting: poll the record's indexed change query until another
         // session writes or the time is up. Nothing is pushed to an agent,
@@ -1046,7 +1035,12 @@ impl MemoryTools {
         // A session that ends meanwhile loses its clock: stop then too.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
         while wait_secs > 0 && std::time::Instant::now() < deadline {
-            if looked.is_some() && self.clocks.last_look(&grant.session_id).is_none() {
+            if looked.is_some()
+                && self
+                    .clocks
+                    .last_look(&grant.agent, &grant.session_id)
+                    .is_none()
+            {
                 break;
             }
             let (cwd, own) = (grant.cwd.clone(), grant.session_id.clone());
@@ -1072,7 +1066,8 @@ impl MemoryTools {
         .and_then(|read| read);
         match read {
             Ok((changes, sources)) => {
-                self.clocks.looked(&grant.session_id, changes.synced_to);
+                self.clocks
+                    .looked(&grant.agent, &grant.session_id, changes.synced_to);
                 ok_json(briefing::changes_json(&changes, &sources))
             }
             Err(e) => tool_error(format!("memory unavailable: {e}")),
