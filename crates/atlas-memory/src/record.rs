@@ -2792,8 +2792,8 @@ fn remove_copies(root: &Path) {
 }
 
 /// A memory neither written nor used for this long is due for expiry: a
-/// candidate archives, an active memory archives only when its citations are
-/// stale (M3, ADR-0018).
+/// candidate archives, an active memory archives only when every file it cites
+/// is gone (M3, ADR-0018).
 pub const EXPIRE_AFTER_MS: i64 = 28 * 24 * 3600 * 1000;
 
 impl RecordStore {

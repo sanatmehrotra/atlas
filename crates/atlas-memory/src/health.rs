@@ -377,24 +377,24 @@ impl RecordStore {
 
     /// Archive what nobody wrote or used within
     /// [`EXPIRE_AFTER_MS`](crate::record::EXPIRE_AFTER_MS) (M3, ADR-0018):
-    /// every such candidate, and an active memory only when `resolver` finds
-    /// its citations stale. An active memory without citations never expires
-    /// on time alone: it is the long-term memory. Returns how many archived.
+    /// every such candidate, and an active memory only when every file it
+    /// cites is gone. Lines that changed make a memory stale, which readers
+    /// are told: the code moving on is no proof that what was learned from it
+    /// is wrong. An active memory without citations never expires on time
+    /// alone: it is the long-term memory. Returns how many archived.
     pub fn expire(&self, now: i64, resolver: &dyn crate::citation::Resolver) -> Result<usize> {
-        use crate::citation::{overall, validate, Validity};
+        use crate::citation::Read;
         use crate::record::State;
         let mut ids = Vec::new();
         for e in self.expiry_candidates(now)? {
-            if e.state == State::Candidate {
-                ids.push(e.id);
-                continue;
-            }
-            let each: Vec<Validity> = e
-                .citations()
-                .iter()
-                .map(|c| validate(c, resolver).0)
-                .collect();
-            if overall(&each) == Some(Validity::Stale) {
+            let gone = |c: &crate::citation::Citation| {
+                matches!(
+                    resolver.read_in_tree(&c.path, c.worktree_root.as_deref()),
+                    Read::Missing
+                )
+            };
+            let cited = e.citations();
+            if e.state == State::Candidate || (!cited.is_empty() && cited.iter().all(gone)) {
                 ids.push(e.id);
             }
         }
@@ -605,12 +605,13 @@ mod tests {
     }
 
     #[test]
-    fn expiry_archives_old_candidates_and_old_stale_citations_only() {
+    fn expiry_archives_old_candidates_and_memories_whose_every_file_is_gone() {
         use crate::citation::{cite, FileResolver};
         use crate::record::{State, CANDIDATE_CONFIDENCE, EXPIRE_AFTER_MS};
         let r = root("expire");
         let store = open_scope(&r).unwrap();
         std::fs::write(r.join("ttl.rs"), "const TTL: u32 = 15;\n").unwrap();
+        std::fs::write(r.join("auth.rs"), "fn auth() {}\n").unwrap();
         let files = FileResolver::new(&r);
         let entry = |content: &str, confidence: f64| NewEntry {
             kind: EntryKind::Fact,
@@ -631,7 +632,10 @@ mod tests {
                 entry("Tokens live 15 minutes", 1.0),
                 1,
                 None,
-                &[cite(&files, "ttl.rs", 1, 1, None).unwrap()],
+                &[
+                    cite(&files, "ttl.rs", 1, 1, None).unwrap(),
+                    cite(&files, "auth.rs", 1, 1, None).unwrap(),
+                ],
             )
             .unwrap()
             .entry
@@ -640,7 +644,12 @@ mod tests {
         let now = 2 + EXPIRE_AFTER_MS;
         // The cited lines still hold: only the candidate expires.
         assert_eq!(store.expire(now, &files).unwrap(), 1);
+        // Changed lines, or one file of two gone: stale, and kept.
         std::fs::write(r.join("ttl.rs"), "const TTL: u32 = 30;\n").unwrap();
+        assert_eq!(store.expire(now, &files).unwrap(), 0);
+        std::fs::remove_file(r.join("ttl.rs")).unwrap();
+        assert_eq!(store.expire(now, &files).unwrap(), 0);
+        std::fs::remove_file(r.join("auth.rs")).unwrap();
         assert_eq!(store.expire(now, &files).unwrap(), 1);
         let state = |id| store.get(id, now).unwrap().unwrap().state;
         assert_eq!(state(candidate), State::Archived);

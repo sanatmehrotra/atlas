@@ -770,9 +770,8 @@ async fn health_one(app: &AppHandle, registry: &MemoryRegistry, cwd: &str) -> Re
             Ok(n) => tracing::info!(target: "atlas::memory_indexer", "dropped {n} old bookkeeping rows"),
             Err(e) => tracing::warn!(target: "atlas::memory_indexer", "memory prune failed: {e:#}"),
         }
-        // Unused candidates, and unused memories whose cited code changed,
-        // leave for the archive. Citations are checked against the file on
-        // disk; a symbol that only moved no longer holds on its own.
+        // Unused candidates, and unused memories whose every cited file is
+        // gone from disk, leave for the archive.
         let resolver = atlas_memory::citation::FileResolver::with_worktrees(store.root(), store.scope_dirs());
         let archived = store.expire(now, &resolver).unwrap_or_else(|e| {
             tracing::warn!(target: "atlas::memory_indexer", "memory expiry failed: {e:#}");
