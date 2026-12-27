@@ -135,8 +135,10 @@ pub struct RetrievedDoc {
 }
 
 /// Per-project memory engine. One instance per project root, shared behind an
-/// `Arc<RwLock<_>>` by the retrieve closure (read) and the indexer (write).
-/// Holds the corpus index (`corpus.sqlite` + a per-model vector file).
+/// `Arc` by retrieval and the indexer. Holds the corpus index
+/// (`corpus.sqlite` + a per-model vector file) behind its own mutex, taken for
+/// one step at a time: an index pass embeds without it, so a search never
+/// waits for the model.
 pub struct MemoryEngine {
     #[allow(dead_code)]
     project_root: PathBuf,
@@ -201,7 +203,7 @@ impl MemoryEngine {
     /// Point the index at another embedding model. The docs stay; vectors the
     /// model already cached come back at once, the rest are embedded by the
     /// next pass. Switching back to an earlier model re-embeds nothing.
-    pub fn reset_index(&mut self, provider_name: &str, dim: usize) -> anyhow::Result<()> {
+    pub fn reset_index(&self, provider_name: &str, dim: usize) -> anyhow::Result<()> {
         self.corpus().switch_model(provider_name, dim)?;
         tracing::info!(provider_name, dim, "memory index on a new embedding model");
         Ok(())
@@ -217,7 +219,7 @@ impl MemoryEngine {
     /// than waiting for a pass to notice the record is gone.
     ///
     /// Returns whether the document was indexed at all.
-    pub fn evict(&mut self, doc_id: &str) -> anyhow::Result<bool> {
+    pub fn evict(&self, doc_id: &str) -> anyhow::Result<bool> {
         self.corpus().evict(doc_id)
     }
 
@@ -229,11 +231,13 @@ impl MemoryEngine {
 
     /// Incrementally index `docs` (the whole corpus), embedding only texts
     /// whose vector the cache does not hold for the current model. Docs gone
-    /// from `docs` are removed. Off the hot path: the indexer calls this
-    /// under the engine **write lock**, while retrieval reads under the read
-    /// lock.
+    /// from `docs` are removed.
+    ///
+    /// The corpus is locked to plan and to write, not while the model runs.
+    /// What changed in between is respected: a document evicted meanwhile
+    /// stays gone, and a pass whose model was switched away writes nothing.
     pub async fn index_corpus(
-        &mut self,
+        &self,
         docs: &[CorpusDoc],
         provider: &MiniLmProvider,
     ) -> anyhow::Result<IndexStats> {
@@ -311,7 +315,7 @@ impl MemoryEngine {
     /// indexer has not reached yet), replacing any prior vector for the same
     /// id. Unlike [`index_corpus`](Self::index_corpus) this never deletes docs
     /// missing from `docs`.
-    pub fn add_embedded(&mut self, docs: &[(CorpusDoc, Vec<f32>)]) -> anyhow::Result<()> {
+    pub fn add_embedded(&self, docs: &[(CorpusDoc, Vec<f32>)]) -> anyhow::Result<()> {
         let mut fresh = std::collections::HashMap::new();
         let mut upsert = Vec::with_capacity(docs.len());
         for (doc, vector) in docs {
@@ -326,6 +330,7 @@ impl MemoryEngine {
             fresh.insert(doc.id.clone(), vector.clone());
         }
         let plan = corpus::Plan {
+            model: self.corpus().model().to_string(),
             upsert,
             delete: vec![],
             need_embed: vec![],
@@ -372,7 +377,7 @@ impl MemoryEngine {
 
     /// The corpus side of the reconciler: the vector file against the cache,
     /// FTS against the docs, and whether the database was started again.
-    pub fn heal(&mut self) -> anyhow::Result<CorpusHealth> {
+    pub fn heal(&self) -> anyhow::Result<CorpusHealth> {
         let mut corpus = self.corpus();
         Ok(CorpusHealth {
             rebuilt_vectors: corpus.heal()?,
@@ -384,7 +389,7 @@ impl MemoryEngine {
     // `retrieve` (Step 6) is implemented in `retrieve.rs` as an `impl MemoryEngine`.
 }
 
-// Compile-time guarantee the engine can sit behind `Arc<RwLock<_>>` shared
+// Compile-time guarantee the engine can sit behind an `Arc` shared
 // across the retrieve callback and the indexer task (Step 4).
 const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
@@ -428,7 +433,7 @@ mod index_corpus_tests {
     }
 
     fn engine_with_two(root: &std::path::Path) -> MemoryEngine {
-        let mut engine = MemoryEngine::open(root.to_path_buf());
+        let engine = MemoryEngine::open(root.to_path_buf());
         engine
             .add_embedded(&[
                 (
@@ -449,7 +454,7 @@ mod index_corpus_tests {
     #[test]
     fn embedded_docs_are_reused_only_while_their_content_is_unchanged() {
         let (_tmp, root) = tmp_root("reuse");
-        let mut engine = MemoryEngine::open(root.clone());
+        let engine = MemoryEngine::open(root.clone());
         engine
             .add_embedded(&[(doc("note:a", "Title\n\nbody a", "h_a"), axis(3))])
             .unwrap();
@@ -482,7 +487,7 @@ mod index_corpus_tests {
     #[test]
     fn evicting_a_document_removes_its_vector_and_its_text_for_good() {
         let (_tmp, root) = tmp_root("evict");
-        let mut engine = MemoryEngine::open(root.clone());
+        let engine = MemoryEngine::open(root.clone());
         engine
             .add_embedded(&[
                 (
@@ -525,7 +530,7 @@ mod index_corpus_tests {
     #[test]
     fn adding_embedded_docs_keeps_everything_else() {
         let (_tmp, root) = tmp_root("keep");
-        let mut engine = MemoryEngine::open(root);
+        let engine = MemoryEngine::open(root);
         engine
             .add_embedded(&[(doc("codebase:src/a.rs", "a", "h1"), axis(1))])
             .unwrap();
@@ -551,7 +556,7 @@ mod index_corpus_tests {
     #[test]
     fn search_ids_ranks_docs_and_skips_excluded_corpora() {
         let (_tmp, root) = tmp_root("search");
-        let mut engine = MemoryEngine::open(root);
+        let engine = MemoryEngine::open(root);
         let mut near_code = doc("codebase:src/x.rs", "x", "hx");
         near_code.corpus = "codebase".into();
         let mut note = doc("note:y", "y", "hy");
@@ -611,7 +616,7 @@ mod index_corpus_tests {
     #[test]
     fn a_model_switch_keeps_docs_and_reuses_cached_vectors() {
         let (_tmp, root) = tmp_root("switch");
-        let mut engine = engine_with_two(&root);
+        let engine = engine_with_two(&root);
         engine.reset_index("other-model", 4).unwrap();
         assert!(
             engine
@@ -651,7 +656,7 @@ mod index_corpus_tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
 
         let (_tmp, root) = tmp_root("e2e");
-        let mut engine = MemoryEngine::open(root);
+        let engine = MemoryEngine::open(root);
 
         let docs = vec![
             doc("a", "rust borrow checker notes", "h1"),

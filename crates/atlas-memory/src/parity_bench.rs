@@ -148,7 +148,7 @@ fn retrieve_is_agent_agnostic_and_well_formed_when_model_available() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
 
-    let mut engine = MemoryEngine::open(root);
+    let engine = MemoryEngine::open(root);
     // Indexed text is `title\n\nbody` (`docstore::split_embedded`); a doc
     // with no body is returned with empty `text`, by design.
     let corpus = vec![

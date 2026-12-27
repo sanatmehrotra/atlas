@@ -455,8 +455,8 @@ pub fn run() {
             // a bounded queue and indexes each open project's corpus into its
             // per-project `atlas_memory::MemoryEngine`, off the chat hot path. The
             // `MemoryRegistry` is the cwd-keyed owner of every engine, shared by
-            // the indexer (write lock) and — later — the retrieve closure (read
-            // lock). Wired here so the queue + registry outlive every window.
+            // the indexer and retrieval. Wired here so the queue + registry
+            // outlive every window.
             let (job_tx, job_rx) = tokio::sync::mpsc::channel::<commands::memory_indexer::Job>(
                 commands::memory_indexer::QUEUE_CAPACITY,
             );

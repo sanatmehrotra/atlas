@@ -3,9 +3,9 @@
 //! Two pieces live here, both in the Tauri app layer (never in `atlas-memory`,
 //! which stays Tauri-free):
 //!
-//! - [`MemoryRegistry`] — a `cwd → Arc<RwLock<MemoryEngine>>` map stored as a
+//! - [`MemoryRegistry`] — a `cwd → Arc<MemoryEngine>` map stored as a
 //!   Tauri managed `State`. It is the **single owner** of each project's engine:
-//!   the retrieve closure (Step 6, read lock) and the indexer (write lock) both
+//!   retrieval and the indexer both
 //!   reach the right engine through it. Opening a project for the first time
 //!   loads its persisted index, starts an FS watcher, and enqueues an initial
 //!   cold [`Job::IndexCorpus`].
@@ -27,7 +27,6 @@ use dashmap::DashMap;
 use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::mpsc;
-use tokio::sync::RwLock;
 
 use super::agent_memory::{collect_corpus, MemoryDoc};
 use super::memory_graph::{model_dir, MODEL_FILES};
@@ -110,7 +109,7 @@ pub const MEMORY_HEALTH_EVENT: &str = "atlas:memory-health";
 /// Stored as a Tauri managed `State<Arc<MemoryRegistry>>`.
 pub struct MemoryRegistry {
     /// One engine per project root, shared (read by retrieve, written by indexer).
-    engines: DashMap<String, Arc<RwLock<MemoryEngine>>>,
+    engines: DashMap<String, Arc<MemoryEngine>>,
     /// Keep each project's `notify` watcher alive (dropping it stops watching).
     watchers: DashMap<String, notify::RecommendedWatcher>,
     /// Producer end of the indexer's bounded queue.
@@ -237,7 +236,7 @@ impl MemoryRegistry {
     /// watcher, and enqueues an initial cold `IndexCorpus{cwd}` — so a freshly
     /// opened project is indexed even before the watcher fires. Subsequent calls
     /// just clone the existing handle (no re-enqueue, no second watcher).
-    pub fn engine_for(&self, cwd: &str) -> Arc<RwLock<MemoryEngine>> {
+    pub fn engine_for(&self, cwd: &str) -> Arc<MemoryEngine> {
         if let Some(existing) = self.engines.get(cwd) {
             return existing.value().clone();
         }
@@ -245,7 +244,7 @@ impl MemoryRegistry {
         // Build outside the map so the shard lock isn't held across the index
         // load I/O. A lost race is harmless: `or_insert_with` keeps whoever
         // won and `ptr_eq` tells us if *we* were the inserter.
-        let fresh = Arc::new(RwLock::new(MemoryEngine::open(PathBuf::from(cwd))));
+        let fresh = Arc::new(MemoryEngine::open(PathBuf::from(cwd)));
         let inserted = self
             .engines
             .entry(cwd.to_string())
@@ -275,7 +274,7 @@ impl MemoryRegistry {
     pub async fn engine_for_async(
         self: &Arc<Self>,
         cwd: &str,
-    ) -> Result<Arc<RwLock<MemoryEngine>>, String> {
+    ) -> Result<Arc<MemoryEngine>, String> {
         let registry = self.clone();
         let cwd = cwd.to_owned();
         tokio::task::spawn_blocking(move || registry.engine_for(&cwd))
@@ -310,7 +309,7 @@ impl MemoryRegistry {
     /// otherwise. Background jobs (index/promotion) use this instead of
     /// [`engine_for`](Self::engine_for) so a stale queued job for a closed
     /// project skips instead of resurrecting the engine + watcher.
-    pub fn open_engine(&self, cwd: &str) -> Option<Arc<RwLock<MemoryEngine>>> {
+    pub fn open_engine(&self, cwd: &str) -> Option<Arc<MemoryEngine>> {
         self.engines.get(cwd).map(|e| e.value().clone())
     }
 
@@ -739,7 +738,7 @@ async fn health_one(app: &AppHandle, registry: &MemoryRegistry, cwd: &str) -> Re
             cwd: cwd.to_string(),
         });
     }
-    let corpus = engine.write().await.heal().map_err(|e| format!("{e:#}"))?;
+    let corpus = engine.heal().map_err(|e| format!("{e:#}"))?;
     if !record.repaired.is_empty() || corpus != atlas_memory::CorpusHealth::default() {
         tracing::info!(
             target: "atlas::memory_indexer",
@@ -773,13 +772,8 @@ pub fn memory_health_status(
     registry.health_status(&project_path)
 }
 
-/// Gather the corpus for `cwd`, diff+embed it into that project's engine under
-/// the **write lock**, and persist. Reuses `agent_memory::collect_corpus` so the
+/// Gather the corpus for `cwd` and diff+embed it into that project's engine. Reuses `agent_memory::collect_corpus` so the
 /// indexer sees exactly what the old build path saw.
-#[expect(
-    clippy::await_holding_invalid_type,
-    reason = "the write lock must span index_corpus: reset + re-embed + persist is one atomic pass"
-)]
 async fn index_one(
     registry: &MemoryRegistry,
     cwd: &str,
@@ -795,20 +789,18 @@ async fn index_one(
     let corpus = collect_corpus(cwd).await;
     let docs: Vec<CorpusDoc> = corpus.iter().map(to_corpus_doc).collect();
 
-    let mut guard = engine.write().await;
     // If the selected embedding model changed since this project was last indexed
     // (different model id or dim), wipe + rebuild — old vectors live in a different
     // space and can't be mixed with the new model's.
-    if !guard.index_params_match(provider) {
-        guard
+    if !engine.index_params_match(provider) {
+        engine
             .reset_index(provider.provider_name(), provider.dim())
             .map_err(|e| e.to_string())?;
     }
-    let stats = guard
+    let stats = engine
         .index_corpus(&docs, provider)
         .await
         .map_err(|e| e.to_string())?;
-    drop(guard);
 
     tracing::info!(
         target: "atlas::memory_indexer",
@@ -1040,16 +1032,13 @@ pub(crate) async fn indexed_vectors(
     let Some(engine) = registry.open_engine(cwd) else {
         return Default::default();
     };
-    let Ok(guard) = engine.try_read() else {
-        return Default::default();
-    };
-    if !guard.index_params_match(provider) {
+    if !engine.index_params_match(provider) {
         return std::collections::HashMap::new();
     }
     docs.iter()
         .filter_map(|d| {
             let c = to_corpus_doc(d);
-            guard
+            engine
                 .cached_vector(&c.id, &c.content_hash)
                 .map(|v| (c.id, v))
         })
@@ -1383,8 +1372,8 @@ mod tests {
         assert!(!Arc::ptr_eq(&engine_a, &engine_b));
 
         // Each engine's memory dir is under its own cwd, never the other's.
-        let dir_a = engine_a.read().await.memory_dir().to_path_buf();
-        let dir_b = engine_b.read().await.memory_dir().to_path_buf();
+        let dir_a = engine_a.memory_dir().to_path_buf();
+        let dir_b = engine_b.memory_dir().to_path_buf();
         assert!(
             dir_a.starts_with(&root_a),
             "A dir {dir_a:?} not under {root_a:?}"

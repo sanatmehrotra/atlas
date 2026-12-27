@@ -112,7 +112,7 @@ fn a_damaged_file_restores_the_snapshot_and_keeps_the_evidence() {
 #[test]
 fn a_torn_corpus_vector_file_heals_without_a_model() {
     let r = root("corpus");
-    let mut engine = atlas_memory::MemoryEngine::open(r.clone());
+    let engine = atlas_memory::MemoryEngine::open(r.clone());
     let v = |i: usize| {
         let mut x = vec![0f32; atlas_memory::DIM];
         x[i] = 1.0;

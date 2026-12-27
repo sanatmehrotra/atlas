@@ -1010,7 +1010,7 @@ mod fixture_corpus {
         )
         .unwrap();
 
-        let mut engine = MemoryEngine::open(root.to_path_buf());
+        let engine = MemoryEngine::open(root.to_path_buf());
         let docs: [(&str, &str, &str, &str, usize); 5] = [
             (
                 "claude:auth.md",
@@ -1205,7 +1205,7 @@ mod relevance_floor {
     /// other, and embeds on the shared axis 0 plus its own axis `i`. Doc 7
     /// also names the grep `prefilter`.
     fn engine(root: &std::path::Path) -> MemoryEngine {
-        let mut engine = MemoryEngine::open(root.to_path_buf());
+        let engine = MemoryEngine::open(root.to_path_buf());
         let docs: Vec<(crate::CorpusDoc, Vec<f32>)> = (1..=40)
             .map(|i| {
                 let extra = if i == 7 {

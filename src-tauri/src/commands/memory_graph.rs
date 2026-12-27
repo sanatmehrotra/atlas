@@ -191,13 +191,10 @@ pub async fn memory_index_build(
         let Some(engine) = registry.open_engine(&project_path) else {
             return Ok(graph);
         };
-        let Ok(mut guard) = engine.try_write() else {
-            return Ok(graph);
-        };
         // A model switch since the lookup leaves this batch in the old space;
         // the indexer re-embeds everything after its reset instead.
-        if guard.index_params_match(&provider) {
-            if let Err(e) = guard.add_embedded(&fresh) {
+        if engine.index_params_match(&provider) {
+            if let Err(e) = engine.add_embedded(&fresh) {
                 tracing::warn!(target: "atlas::memory", "graph vectors not kept in the index: {e}");
             }
         }
@@ -381,15 +378,12 @@ pub async fn memory_index_query(
         .map_err(|e| format!("embed query: {e}"))?;
 
     let engine = registry.inner().engine_for_async(&project_path).await?;
-    let guard = engine
-        .try_read()
-        .map_err(|_| "Memory index is being updated. Try again shortly.")?;
     // Vectors from another embedding model live in a different space; until the
     // indexer rebuilds, there is nothing comparable to rank.
-    if !guard.index_params_match(&provider) {
+    if !engine.index_params_match(&provider) {
         return Ok(vec![]);
     }
-    let hits = guard
+    let hits = engine
         .search_ids(&qv, k, &GRAPH_EXCLUDED_CORPORA)
         .map_err(|e| format!("query: {e}"))?;
     Ok(hits

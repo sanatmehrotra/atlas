@@ -30,6 +30,8 @@ const LEGACY_FILES: [&str; 3] = ["hnsw.usearch", "manifest.json", "docstore.json
 
 /// What an index pass must do: ids index into the caller's docs.
 pub struct Plan {
+    /// The model the plan was made for; [`CorpusIndex::apply`] refuses another's.
+    pub model: String,
     /// Docs new or changed (written as rows).
     pub upsert: Vec<String>,
     /// Docs gone from the corpus.
@@ -48,6 +50,9 @@ pub struct CorpusIndex {
     /// The database was damaged and replaced by an empty one on open (taken
     /// by the next health pass).
     pub recreated: bool,
+    /// Docs evicted since the last [`plan`](Self::plan): the pass applying it
+    /// gathered them before they were forgotten, and must not bring them back.
+    evicted: BTreeSet<String>,
     _fallback: Option<PrivateDirectory>,
 }
 
@@ -192,6 +197,7 @@ impl CorpusIndex {
             dims,
             vectors,
             recreated,
+            evicted: BTreeSet::new(),
             _fallback: None,
         };
         me.heal()?;
@@ -320,7 +326,8 @@ impl CorpusIndex {
     }
 
     /// What indexing `docs` (the whole corpus) must do.
-    pub fn plan(&self, docs: &[CorpusDoc]) -> Result<Plan> {
+    pub fn plan(&mut self, docs: &[CorpusDoc]) -> Result<Plan> {
+        self.evicted.clear();
         let conn = self.conn();
         let stored: HashMap<String, String> = conn
             .prepare("SELECT id, content_hash FROM docs")?
@@ -328,6 +335,7 @@ impl CorpusIndex {
             .collect::<rusqlite::Result<_>>()?;
         let mut get = conn.prepare_cached("SELECT 1 FROM embed_cache WHERE key = ?1")?;
         let mut plan = Plan {
+            model: self.model.clone(),
             upsert: vec![],
             delete: vec![],
             need_embed: vec![],
@@ -371,6 +379,13 @@ impl CorpusIndex {
         docs: &[CorpusDoc],
         fresh: &HashMap<String, Vec<f32>>,
     ) -> Result<IndexStats> {
+        if plan.model != self.model {
+            anyhow::bail!(
+                "planned for model {}, index is on {} now",
+                plan.model,
+                self.model
+            );
+        }
         let by_id: HashMap<&str, &CorpusDoc> = docs.iter().map(|d| (d.id.as_str(), d)).collect();
         let mut added_vectors: Vec<(i64, Vec<f32>)> = Vec::new();
         let mut added = 0;
@@ -382,6 +397,9 @@ impl CorpusIndex {
                 let Some(d) = by_id.get(id.as_str()) else {
                     continue;
                 };
+                if self.evicted.contains(id) {
+                    continue;
+                }
                 let existed = tx
                     .query_row("SELECT rowid FROM docs WHERE id = ?1", [id], |r| {
                         r.get::<_, i64>(0)
@@ -577,6 +595,7 @@ impl CorpusIndex {
             .is_some();
         if existed {
             let plan = Plan {
+                model: self.model.clone(),
                 upsert: vec![],
                 delete: vec![id.to_string()],
                 need_embed: vec![],
@@ -584,6 +603,7 @@ impl CorpusIndex {
             };
             self.apply(&plan, &[], &HashMap::new())?;
         }
+        self.evicted.insert(id.to_string());
         Ok(existed)
     }
 
@@ -647,6 +667,41 @@ mod tests {
         let dir = first.dir.clone();
         drop(first);
         assert!(!dir.exists(), "private fallback must be cleaned up");
+    }
+
+    /// A pass embeds without the lock, so a forget can land between its plan
+    /// and its write: the forgotten text must not come back with the write.
+    #[test]
+    fn a_doc_evicted_while_a_pass_embeds_stays_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = CorpusIndex::open(dir.path()).unwrap();
+        index(&mut idx, "h1", unit(0));
+        let docs = vec![CorpusDoc {
+            id: "note:a".into(),
+            text: "a changed note".into(),
+            content_hash: "h2".into(),
+            corpus: "note".into(),
+        }];
+        let plan = idx.plan(&docs).unwrap();
+        assert!(idx.evict("note:a").unwrap());
+        let fresh = HashMap::from([("note:a".to_string(), unit(1))]);
+        idx.apply(&plan, &docs, &fresh).unwrap();
+        assert!(idx.doc("note:a").is_none());
+        assert!(idx.search_dense(&unit(1), 1).is_empty());
+
+        // The next pass gathers the corpus again; a doc in it is really there.
+        let plan = idx.plan(&docs).unwrap();
+        idx.apply(&plan, &docs, &fresh).unwrap();
+        assert!(idx.doc("note:a").is_some());
+    }
+
+    #[test]
+    fn a_plan_for_another_model_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = CorpusIndex::open(dir.path()).unwrap();
+        let plan = idx.plan(&[]).unwrap();
+        idx.switch_model("other", DIM).unwrap();
+        assert!(idx.apply(&plan, &[], &HashMap::new()).is_err());
     }
 
     /// An edit committed to the database whose vector file save never
