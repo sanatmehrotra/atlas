@@ -262,6 +262,16 @@ impl MemoryRegistry {
         *self.provider.lock().await = None;
     }
 
+    /// The embedding model in use changed: another was selected, or the
+    /// selected one finished downloading. Every open project embeds its
+    /// documents (index) and its memories (health) with it.
+    pub fn model_changed(&self) {
+        for cwd in self.open_cwds() {
+            self.queue.send(Job::IndexCorpus { cwd: cwd.clone() });
+            self.queue.send(Job::Health { cwd });
+        }
+    }
+
     /// Test hook: a registry with a custom debounce window.
     #[cfg(test)]
     fn with_window(job_tx: mpsc::Sender<Job>, window: Duration) -> Self {
@@ -275,6 +285,7 @@ impl MemoryRegistry {
     /// opened project is indexed even before the watcher fires. Subsequent calls
     /// just clone the existing handle (no re-enqueue, no second watcher).
     pub fn engine_for(&self, cwd: &str) -> Arc<MemoryEngine> {
+        let cwd = cwd.trim_end_matches('/');
         if let Some(existing) = self.engines.get(cwd) {
             return existing.value().clone();
         }
@@ -332,6 +343,21 @@ impl MemoryRegistry {
         Ok(())
     }
 
+    /// Open `cwd`'s memory in the background, if it is not open: what a
+    /// session start calls. Nothing else in ordinary work opens it, and an
+    /// unopened project gets no index, no health pass, no backup and no
+    /// expiry.
+    pub fn open_in_background(self: &Arc<Self>, cwd: &str) {
+        let cwd = cwd.trim_end_matches('/').to_string();
+        if self.engines.contains_key(&cwd) {
+            return;
+        }
+        let registry = self.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            registry.engine_for(&cwd);
+        });
+    }
+
     /// Fire-and-forget background reindex nudge for `cwd` (Step 5). Designed to
     /// be called from the hot `TauriDeltaSink::emit` path on `TurnFinished`: it
     /// **never blocks and never `.await`s**. A full queue is dropped with a
@@ -348,7 +374,9 @@ impl MemoryRegistry {
     /// [`engine_for`](Self::engine_for) so a stale queued job for a closed
     /// project skips instead of resurrecting the engine + watcher.
     pub fn open_engine(&self, cwd: &str) -> Option<Arc<MemoryEngine>> {
-        self.engines.get(cwd).map(|e| e.value().clone())
+        self.engines
+            .get(cwd.trim_end_matches('/'))
+            .map(|e| e.value().clone())
     }
 
     /// Release everything held for `cwd`: dropping the watcher stops the OS watch
@@ -419,18 +447,20 @@ impl MemoryRegistry {
                     }
                 }
 
-                // The Claude memory dir — the bulk of the corpus. Created
-                // eagerly so the watch can attach before the first memory is
-                // ever written.
+                // The Claude memory dir — the bulk of the corpus — when there
+                // is one. Never created: it is Claude's, and every project
+                // opens here now. A first memory written later is read by the
+                // pass each finished turn queues.
                 let mem_dir = super::agent_memory::claude_memory_dir(cwd);
-                let _ = std::fs::create_dir_all(&mem_dir);
-                match w.watch(&mem_dir, notify::RecursiveMode::Recursive) {
-                    Ok(()) => watched_any = true,
-                    Err(e) => {
-                        tracing::warn!(
-                            target: "atlas::memory_indexer",
-                            "watch {} failed: {e}", mem_dir.display()
-                        );
+                if mem_dir.is_dir() {
+                    match w.watch(&mem_dir, notify::RecursiveMode::Recursive) {
+                        Ok(()) => watched_any = true,
+                        Err(e) => {
+                            tracing::warn!(
+                                target: "atlas::memory_indexer",
+                                "watch {} failed: {e}", mem_dir.display()
+                            );
+                        }
                     }
                 }
 
@@ -605,7 +635,7 @@ async fn handle(app: &AppHandle, registry: &MemoryRegistry, job: Job) {
             catch_up(app, registry, &cwd, writer).await;
         }
         Job::Compact { cwd } => {
-            if let Err(e) = compact_one(registry, &cwd).await {
+            if let Err(e) = compact_one(&cwd).await {
                 tracing::warn!(target: "atlas::memory_indexer", "Compact {cwd} failed: {e}");
             }
         }
@@ -691,9 +721,6 @@ async fn rewound_check(app: &AppHandle, sessions: Vec<(String, String)>) {
 /// One reconciler pass for `cwd`: the record (check → repair → snapshot) and
 /// the corpus (vector file, FTS). Stored for the panel and announced.
 async fn health_one(app: &AppHandle, registry: &MemoryRegistry, cwd: &str) -> Result<(), String> {
-    let Some(engine) = registry.open_engine(cwd) else {
-        return Ok(());
-    };
     // The vector backfill (VectorsMissing) runs only with the model loaded,
     // and a model switch has just dropped it. A no-op when not downloaded.
     let _ = registry.provider(app).await;
@@ -770,7 +797,15 @@ async fn health_one(app: &AppHandle, registry: &MemoryRegistry, cwd: &str) -> Re
             cwd: cwd.to_string(),
         });
     }
-    let corpus = engine.heal().map_err(|e| format!("{e:#}"))?;
+    // The corpus index only when the project is open here; the record's
+    // checks, backup and expiry above need no index.
+    let corpus = match registry.open_engine(cwd) {
+        Some(engine) => tokio::task::spawn_blocking(move || engine.heal())
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("{e:#}"))?,
+        None => atlas_memory::CorpusHealth::default(),
+    };
     if !record.repaired.is_empty() || corpus != atlas_memory::CorpusHealth::default() {
         tracing::info!(
             target: "atlas::memory_indexer",
@@ -814,9 +849,12 @@ async fn index_one(
 ) -> Result<(), String> {
     // Get-only: a job that outlived its project's close is a skip, not a
     // resurrection (engine_for here would re-open the engine AND restart the
-    // watcher). Never-opened projects get their cold index at first memory use
-    // (engine_for enqueues one on open).
+    // watcher). A session start opens it (`open_in_background`).
     let Some(engine) = registry.open_engine(cwd) else {
+        tracing::info!(
+            target: "atlas::memory_indexer",
+            "index pass for {cwd} skipped: its memory is not open"
+        );
         return Ok(());
     };
     let corpus = collect_corpus(cwd).await;
@@ -877,12 +915,7 @@ async fn index_one(
 /// in two or more repositories are promoted to `~/.atlas/memory`
 /// (`atlas_memory::global`). Idempotent, so running it on every open and after
 /// every storing extraction is safe.
-async fn compact_one(registry: &MemoryRegistry, cwd: &str) -> Result<(), String> {
-    // Get-only for the same reason as `index_one`: don't resurrect a closed
-    // project. Its promotion runs again next open.
-    if registry.open_engine(cwd).is_none() {
-        return Ok(());
-    }
+async fn compact_one(cwd: &str) -> Result<(), String> {
     let cwd = cwd.to_string();
     let promoted = tokio::task::spawn_blocking(move || -> Result<usize, String> {
         let store = super::shared_memory::store_for(&cwd)?;
@@ -1316,6 +1349,32 @@ mod tests {
         assert!(matches!(job_rx.try_recv(), Ok(Job::Compact { .. })));
         assert!(matches!(job_rx.try_recv(), Ok(Job::Health { cwd: c }) if c == cwd));
         assert_eq!(registry.open_cwds(), vec![cwd]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Documents indexed by their words alone, and memories without a vector,
+    /// are embedded as soon as there is a model for them.
+    #[test]
+    fn a_new_model_reindexes_every_open_project() {
+        let (job_tx, mut job_rx) = mpsc::channel::<Job>(16);
+        let registry = MemoryRegistry::with_window(job_tx, Duration::from_millis(50));
+        let root = tmp_root("model");
+        let cwd = root.to_string_lossy().to_string();
+        let _ = registry.engine_for(&format!("{cwd}/"));
+        assert!(
+            registry.open_engine(&cwd).is_some(),
+            "one engine per folder"
+        );
+        while job_rx.try_recv().is_ok() {}
+        registry.queue.index_started(&cwd);
+
+        registry.model_changed();
+        assert!(matches!(job_rx.try_recv(), Ok(Job::IndexCorpus { cwd: c }) if c == cwd));
+        assert!(matches!(job_rx.try_recv(), Ok(Job::Health { cwd: c }) if c == cwd));
+        assert!(
+            !super::super::agent_memory::claude_memory_dir(&cwd).exists(),
+            "opening a project leaves Claude's own folder alone"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 

@@ -385,6 +385,10 @@ pub async fn model_download(app: AppHandle, id: String) -> Result<(), String> {
             "atlas:model-download:progress",
         )
         .await;
+        if result.is_ok() && id == selected_embedding_id(&app) {
+            app.state::<std::sync::Arc<MemoryRegistry>>()
+                .model_changed();
+        }
         let _ = app.emit(
             "atlas:model-download:done",
             DownloadDone {
@@ -468,11 +472,7 @@ pub async fn model_select(
 
     // Drop the cached model so the next call loads the newly selected one.
     registry.invalidate_provider().await;
-    // A health pass per open project backfills the new model's vectors for
-    // every memory (VectorsMissing → sync_vectors).
-    for cwd in registry.open_cwds() {
-        let _ = registry.enqueue(crate::commands::memory_indexer::Job::Health { cwd });
-    }
+    registry.model_changed();
 
     let _ = app.emit("atlas:models-changed", ());
     Ok(SelectResult { needs_reindex })

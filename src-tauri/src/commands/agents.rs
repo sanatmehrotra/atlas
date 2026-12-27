@@ -971,6 +971,9 @@ impl SharingGatedLifecycle {
                         LifecycleWrite::Started { session_id, agent, cwd } => {
                             if app.state::<MemorySharingState>().is_enabled(&cwd) {
                                 memory.session_started(&session_id, &agent, &cwd);
+                                if let Some(registry) = app.try_state::<Arc<MemoryRegistry>>() {
+                                    registry.open_in_background(&cwd);
+                                }
                             }
                         }
                         LifecycleWrite::Ended { session_id, agent } => {

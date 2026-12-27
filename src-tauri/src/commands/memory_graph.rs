@@ -18,7 +18,7 @@ use std::sync::Arc;
 use atlas_embed::{BruteForce, Embedder};
 use atlas_memory::CorpusDoc;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use super::agent_memory::{collect_corpus, MemoryDoc};
 use super::memory_indexer::{indexed_vectors, to_corpus_doc, MemoryRegistry};
@@ -88,6 +88,9 @@ pub async fn memory_embed_download(app: AppHandle) -> Result<(), String> {
             "atlas:memory-embed:progress",
         )
         .await;
+        if result.is_ok() {
+            app.state::<Arc<MemoryRegistry>>().model_changed();
+        }
         let _ = app.emit(
             "atlas:memory-embed:done",
             DownloadDone {
