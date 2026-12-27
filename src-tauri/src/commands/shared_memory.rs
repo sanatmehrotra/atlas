@@ -1,6 +1,6 @@
 //! Shared Cross-Agent Memory — the Tauri face of the record store.
 //!
-//! Every agent on a repository (Claude, Codex, the native agent, …) is a
+//! Every agent on a repository (Claude, Codex, OpenCode, …) is a
 //! separate subprocess with its own context window; shared memory is the
 //! record they all read and write through this backend. The record itself —
 //! events, entries, sessions in one SQLite database per scope — is

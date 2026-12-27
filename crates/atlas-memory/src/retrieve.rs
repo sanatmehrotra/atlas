@@ -18,7 +18,7 @@
 //!
 //! The graph memory that used to be a down-weighted secondary list was removed
 //! (#89): what it held (the legacy shared log) lives in the record store, whose
-//! entries are in the HNSW corpus.
+//! entries are documents of the index.
 //!
 //! 4. **Relevance floor.** RRF ranks; it never says "nothing here". So a hit
 //!    is admitted only on evidence of its own: its text carries query terms
@@ -113,7 +113,7 @@ struct Ranked {
 }
 
 impl MemoryEngine {
-    /// Retrieval over the HNSW, with global memory blended in when local is
+    /// Document search, with global memory blended in when local is
     /// sparse. Returns up to `limit` deduped [`RetrievedDoc`]s, embedding-floored.
     /// Empty on a trivial query or when nothing clears the cosine floor.
     ///

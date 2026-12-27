@@ -300,8 +300,8 @@ mod tests {
         }
     }
 
-    /// Whatever leaves for the model is redacted first: the gateway and BYOK
-    /// providers never see a secret the transcript carried.
+    /// Whatever leaves for the model is redacted first: a
+    /// provider never sees a secret the transcript carried.
     #[tokio::test]
     async fn extraction_prompt_is_redacted_before_it_is_sent() {
         let secret = "sk-proj-AbCdEf0123456789GhIjKlMnOpQrStUv";

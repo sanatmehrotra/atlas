@@ -326,9 +326,8 @@ fn redact_doc(doc: &mut MemoryDoc) {
 }
 
 /// Agents whose sessions are already indexed by a dedicated, richer reader —
-/// the capture fallback must skip them or every Claude/Codex session would
-/// enter the corpus twice under two different sources. The native agent has no
-/// dedicated reader, so its sessions come from capture like any plugin's.
+/// the capture fallback must skip them or every Codex session would
+/// enter the corpus twice under two different sources.
 fn capture_covered_agent(agent: &str) -> bool {
     agent == "codex"
 }
@@ -336,8 +335,8 @@ fn capture_covered_agent(agent: &str) -> bool {
 /// Generic corpus reader over Atlas's OWN capture store (`.atlas/sessions.db`,
 /// atlas-checkpoint). The capture middleware records EVERY agent's sessions +
 /// redacted message bodies with the plugin id in the `agent` column, so this
-/// one reader gives the native agent, opencode / cursor / kilo — and any future
-/// ACP plugin — memory-corpus coverage with zero per-agent code. `source` is
+/// one reader gives Claude, opencode, cursor and any future ACP agent
+/// memory-corpus coverage with zero per-agent code. `source` is
 /// the plugin id verbatim (it becomes the Graph corpus + the Memory tab's agent grouping).
 /// No-op when capture is disabled for the project — those agents then
 /// contribute only via the promoted shared-memory events, same as before.

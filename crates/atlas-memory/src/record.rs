@@ -1,12 +1,12 @@
 //! The shared-memory **record store**: one SQLite database per scope.
 //!
-//! Every agent on a repository — native and ACP — writes into this one record,
+//! Every agent on a repository writes into this one record,
 //! through the Tauri backend, which is its only writer. It replaces the JSONL
 //! event log (`.atlas/shared-memory/events.jsonl` + `state.json`) and absorbs
 //! the extracted-memory markdown (`.atlas/memory/extracted/*.md`) on first open
 //! (see [`legacy`]).
 //!
-//! The tables (`<scope root>/.atlas/memory/memory.sqlite`, WAL; schema v5):
+//! The tables (`<scope root>/.atlas/memory/memory.sqlite`, WAL):
 //!
 //! - **revisions** — canonical and immutable: every write to an entry
 //!   (insert, replace, merge, edit, fold, import, forget, …) appends one row

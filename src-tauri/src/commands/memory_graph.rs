@@ -152,12 +152,8 @@ pub async fn memory_index_build(
         return Err("model-not-downloaded".into());
     }
 
-    // Exclude the codebase index (source "codebase") — the memory graph is about
-    // sessions / preferences / notes, not source files (a dedicated Code Graph was
-    // intentionally dropped). Folding the whole codebase in (added in 0.1.18)
-    // ballooned this corpus from dozens of docs to hundreds, making "Indexing
-    // memory…" crawl on the CPU embedder. The codebase still feeds the
-    // `memory_retrieve` HNSW path, which genuinely needs it.
+    // Indexes from before ADR-0021 may still hold source files (source
+    // "codebase"); the memory graph is about sessions, preferences and notes.
     let docs: Vec<MemoryDoc> = collect_corpus(&project_path)
         .await
         .into_iter()
