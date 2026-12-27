@@ -797,7 +797,7 @@ export function requestPermissionLongArgs(): Promise<void> {
     title: "Run shell pipeline",
     kind: "execute",
     rawInput: { command: LONG_COMMAND },
-    options: standardOptions("shell pipelines like this"),
+    options: standardOptions(`commands that start with ${LONG_COMMAND}`),
     result: (allowed) => (allowed ? LONG_COMMAND_RESULT : "Rejected by user."),
     reply: (decision, option) =>
       decision.kind === "cancelled"
