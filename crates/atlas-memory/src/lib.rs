@@ -376,6 +376,7 @@ impl MemoryEngine {
     /// FTS against the docs, and whether the database was started again.
     pub fn heal(&self) -> anyhow::Result<CorpusHealth> {
         let mut corpus = self.corpus();
+        corpus.collect_garbage()?;
         Ok(CorpusHealth {
             rebuilt_vectors: corpus.heal()?,
             rebuilt_fts: corpus.repair_fts()?,

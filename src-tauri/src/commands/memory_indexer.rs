@@ -765,6 +765,11 @@ async fn health_one(app: &AppHandle, registry: &MemoryRegistry, cwd: &str) -> Re
         if let Err(e) = store.snapshot_if_due(now) {
             tracing::warn!(target: "atlas::memory_indexer", "memory snapshot failed: {e:#}");
         }
+        match store.prune(now) {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(target: "atlas::memory_indexer", "dropped {n} old bookkeeping rows"),
+            Err(e) => tracing::warn!(target: "atlas::memory_indexer", "memory prune failed: {e:#}"),
+        }
         // Unused candidates, and unused memories whose cited code changed,
         // leave for the archive. Citations are checked against the file on
         // disk; a symbol that only moved no longer holds on its own.

@@ -26,6 +26,13 @@ pub const SNAPSHOT_FILE: &str = "memory.snapshot.sqlite";
 /// A snapshot is refreshed at most this often.
 pub const SNAPSHOT_EVERY_MS: i64 = 24 * 3600 * 1000;
 
+/// [`RecordStore::prune`] keeps everything younger than this, ...
+const KEEP_MS: i64 = 180 * 24 * 3600 * 1000;
+/// ... the newest events whatever their age, ...
+const KEEP_EVENTS: i64 = 5000;
+/// ... and the newest rows of each other kind.
+const KEEP_ROWS: i64 = 500;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Issue {
@@ -264,6 +271,68 @@ impl RecordStore {
         Ok(n)
     }
 
+    /// Drop bookkeeping nobody will read again: old log events, handoff
+    /// notes, verdicts and dreams past what any reader reaches back for, and
+    /// the extraction counters of sessions long over. Memories and their
+    /// revisions are never touched (ADR-0017). Returns how many rows and files
+    /// went.
+    pub fn prune(&self, now: i64) -> Result<usize> {
+        let old = now - KEEP_MS;
+        let mut gone = 0;
+        {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            for (sql, keep) in [
+                // The newest event stays whatever its age: the next one's
+                // number is counted from it.
+                (
+                    "DELETE FROM events WHERE ts < ?1 AND seq <= (SELECT MAX(seq) FROM events) - ?2",
+                    KEEP_EVENTS,
+                ),
+                (
+                    "DELETE FROM episodes WHERE ended_at < ?1 AND session NOT IN \
+                     (SELECT session FROM episodes ORDER BY ended_at DESC LIMIT ?2)",
+                    KEEP_ROWS,
+                ),
+                (
+                    "DELETE FROM feedback WHERE at < ?1 AND rowid NOT IN \
+                     (SELECT rowid FROM feedback ORDER BY rowid DESC LIMIT ?2)",
+                    KEEP_ROWS,
+                ),
+                (
+                    "DELETE FROM dreams WHERE at < ?1 AND id NOT IN \
+                     (SELECT id FROM dreams ORDER BY id DESC LIMIT ?2) \
+                     AND id NOT IN (SELECT dream_id FROM dream_proposals WHERE status = 'pending')",
+                    KEEP_ROWS,
+                ),
+            ] {
+                gone += tx.execute(sql, [old, keep])?;
+            }
+            gone += tx.execute(
+                "DELETE FROM dream_proposals WHERE dream_id NOT IN (SELECT id FROM dreams)",
+                [],
+            )?;
+            tx.execute(
+                "DELETE FROM retracted_events WHERE seq NOT IN (SELECT seq FROM events)",
+                [],
+            )?;
+            tx.commit()?;
+        }
+        let states = memory_dir(self.root()).join("extract-state");
+        for file in std::fs::read_dir(states).into_iter().flatten().flatten() {
+            let written = file
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(now, |d| i64::try_from(d.as_millis()).unwrap_or(now));
+            if written < old && std::fs::remove_file(file.path()).is_ok() {
+                gone += 1;
+            }
+        }
+        Ok(gone)
+    }
+
     /// Refresh `memory.snapshot.sqlite` when the last one is older than a
     /// day (or missing): `VACUUM INTO` a temp file, then rename. Returns
     /// whether it wrote one. `now` is in ms; the snapshot's age is read from
@@ -363,6 +432,50 @@ mod tests {
             .unwrap()
             .entry
             .id
+    }
+
+    #[test]
+    fn pruning_drops_old_bookkeeping_and_no_memory() {
+        let r = root("prune");
+        let store = open_scope(&r).unwrap();
+        let day = 24 * 3600 * 1000;
+        let now = 1000 * day;
+        let id = write(&store, "Deploys go through Fly", 1);
+        for n in 0..(KEEP_EVENTS + 20) {
+            store
+                .append_event(
+                    crate::record::NewEvent {
+                        agent: "claude".into(),
+                        session_id: format!("s{n}"),
+                        kind: crate::record::EventKind::SessionEnd,
+                        key: String::new(),
+                        payload: serde_json::json!({}),
+                    },
+                    n + 2,
+                )
+                .unwrap();
+        }
+        let states = memory_dir(&r).join("extract-state");
+        std::fs::create_dir_all(&states).unwrap();
+        std::fs::write(states.join("s1.json"), "{}").unwrap();
+
+        assert_eq!(store.prune(100 * day).unwrap(), 0, "nothing is old yet");
+        assert!(store.prune(now).unwrap() >= 20);
+        let kept = store.events_newest(usize::MAX >> 1).unwrap().len();
+        assert_eq!(
+            kept as i64, KEEP_EVENTS,
+            "the newest stay whatever their age"
+        );
+        assert!(states.join("s1.json").exists(), "written just now");
+        assert_eq!(
+            store.get(id, now).unwrap().unwrap().content,
+            "Deploys go through Fly"
+        );
+        assert!(!store.history(id).unwrap().is_empty());
+        assert!(store.check().unwrap().is_empty());
+        let next = store.session_started("later", "claude", now).unwrap();
+        assert_eq!(next.seq as i64, KEEP_EVENTS + 22, "the numbering goes on");
+        assert_eq!(store.prune(now).unwrap(), 1, "one in, the oldest out");
     }
 
     #[test]

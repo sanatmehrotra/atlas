@@ -359,6 +359,41 @@ impl CorpusIndex {
         Ok(want.len())
     }
 
+    /// Drop cached vectors of passages no document has any more, under every
+    /// model the cache holds. Returns how many went.
+    pub fn collect_garbage(&self) -> Result<usize> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let hashes: Vec<String> = tx
+            .prepare("SELECT DISTINCT hash FROM passages")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        // Before the first pass there is nothing to compare with.
+        if hashes.is_empty() {
+            return Ok(0);
+        }
+        let models: Vec<String> = tx
+            .prepare("SELECT DISTINCT model FROM embed_cache")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let live: std::collections::HashSet<[u8; 32]> = models
+            .iter()
+            .flat_map(|m| hashes.iter().map(move |h| cache_key(m, h)))
+            .collect();
+        let dead: Vec<Vec<u8>> = tx
+            .prepare("SELECT key FROM embed_cache")?
+            .query_map([], |r| r.get::<_, Vec<u8>>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|k| <[u8; 32]>::try_from(k.as_slice()).map_or(true, |k| !live.contains(&k)))
+            .collect();
+        for key in &dead {
+            tx.execute("DELETE FROM embed_cache WHERE key = ?1", [key])?;
+        }
+        tx.commit()?;
+        Ok(dead.len())
+    }
+
     /// Rebuild `docs_fts` from `docs` when they disagree. Returns whether it did.
     pub fn repair_fts(&self) -> Result<bool> {
         let conn = self.conn();
@@ -924,6 +959,22 @@ mod tests {
 
         idx.evict("note:long").unwrap();
         assert_eq!(idx.passages_len(), 0);
+    }
+
+    /// Every edit left the old text's vector behind for good.
+    #[test]
+    fn vectors_of_passages_no_document_has_are_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut idx = CorpusIndex::open(dir.path()).unwrap();
+        index(&mut idx, "h1", unit(0));
+        idx.cache_vectors(&[(passage_hash("gone"), unit(1))], "another-model")
+            .unwrap();
+        idx.cache_vectors(&[(passage_hash("a note"), unit(1))], "another-model")
+            .unwrap();
+        assert_eq!(idx.collect_garbage().unwrap(), 1);
+        assert_eq!(idx.collect_garbage().unwrap(), 0);
+        assert_eq!(idx.heal().unwrap(), 0, "what is in use stays");
+        assert_eq!(idx.search_dense(&unit(0), 1).len(), 1);
     }
 
     #[test]
