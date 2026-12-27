@@ -138,8 +138,8 @@ impl EventKind {
     }
 }
 
-/// The six kinds of shared-memory entry (CONTEXT.md § "Shared memory domain").
-/// Active plan and File changed are working memory; the other four are durable.
+/// The seven kinds of shared-memory entry (CONTEXT.md § "Shared memory domain").
+/// Active plan and File changed are working memory; the other five are durable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EntryKind {
@@ -219,7 +219,7 @@ impl EntryKind {
         })
     }
 
-    /// The four durable kinds (accumulate, searchable, promotable).
+    /// The five durable kinds (accumulate, searchable, promotable).
     pub fn is_durable(self) -> bool {
         matches!(
             self,

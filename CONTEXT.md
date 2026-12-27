@@ -62,7 +62,7 @@ Glossary of domain terms as this project uses them. Decisions with lasting conse
 - **Architecture** — a structural note about how the system fits together. Shown capped; never evicted.
 - **Preference** — how the user wants things done, or a correction with the rule to follow next time. Briefed first, newest first; never ranked by age.
 
-The six kinds have two lifetimes. **Working memory** is Active plan and File changed: it describes the current stretch of work, replaces by key, is always shown to an agent fresh, and never ages or travels beyond the project. **Durable memory** is Decision, Fact, Failure, Architecture and Preference: it accumulates, stays true across sessions, is what agents search, and is what can be promoted beyond one project. Both are shared memory.
+The seven kinds have two lifetimes. **Working memory** is Active plan and File changed: it describes the current stretch of work, replaces by key, is always shown to an agent fresh, and never ages or travels beyond the project. **Durable memory** is Decision, Fact, Failure, Architecture and Preference: it accumulates, stays true across sessions, is what agents search, and is what can be promoted beyond one project. Both are shared memory.
 
 **Scope** of shared memory is the repository: every worktree and every subdirectory launch of one repository shares one memory. Outside a repository the scope is the directory the agent was started in.
 

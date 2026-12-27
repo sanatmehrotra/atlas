@@ -379,6 +379,39 @@ impl MemoryRegistry {
             .map(|e| e.value().clone())
     }
 
+    /// Every open engine of `cwd`'s repository: the folder's own and those of
+    /// its other worktrees, which index the same record.
+    pub async fn engines_of_scope(&self, cwd: &str) -> Vec<Arc<MemoryEngine>> {
+        let open: Vec<(String, Arc<MemoryEngine>)> = self
+            .engines
+            .iter()
+            .map(|e| (e.key().clone(), e.value().clone()))
+            .collect();
+        let cwd = cwd.trim_end_matches('/').to_string();
+        tokio::task::spawn_blocking(move || {
+            // Finding a scope may run git, so off the async runtime.
+            let scope = |dir: &str| atlas_checkpoint::git::scope_root(Path::new(dir));
+            let wanted = scope(&cwd);
+            open.into_iter()
+                .filter(|(dir, _)| *dir == cwd || scope(dir) == wanted)
+                .map(|(_, engine)| engine)
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// The record of `cwd`'s repository changed by hand (an approval, an
+    /// archive, a merge): its documents and its global facts follow.
+    pub fn record_changed(&self, cwd: &str) {
+        self.queue.send(Job::IndexCorpus {
+            cwd: cwd.to_string(),
+        });
+        self.queue.send(Job::Compact {
+            cwd: cwd.to_string(),
+        });
+    }
+
     /// Release everything held for `cwd`: dropping the watcher stops the OS watch
     /// and drops the callback's `sig_tx`, which ends the debounce task; dropping
     /// the engine frees its in-RAM HNSW/docstore. No persist needed — the indexer

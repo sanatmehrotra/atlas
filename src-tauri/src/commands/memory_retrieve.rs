@@ -107,11 +107,27 @@ pub async fn evict_doc(app: &AppHandle, project_path: &str, doc_id: &str) -> boo
     let Ok(engine) = registry.inner().engine_for_async(project_path).await else {
         return false;
     };
+    // Another folder of the same repository (a worktree) indexes the same
+    // record: its copy goes too.
+    let mut engines = registry.engines_of_scope(project_path).await;
+    if !engines.iter().any(|e| Arc::ptr_eq(e, &engine)) {
+        engines.push(engine);
+    }
     let id = doc_id.to_string();
-    let evicted = tokio::task::spawn_blocking(move || engine.evict(&id))
-        .await
-        .map_err(anyhow::Error::from)
-        .and_then(|r| r);
+    let evicted = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+        let mut any = false;
+        for engine in engines {
+            any |= engine.evict(&id)?;
+        }
+        Ok(any)
+    })
+    .await
+    .map_err(anyhow::Error::from)
+    .and_then(|r| r);
+    // A forgotten fact no longer counts towards global memory.
+    let _ = registry.enqueue(super::memory_indexer::Job::Compact {
+        cwd: project_path.to_string(),
+    });
     match evicted {
         Ok(removed) => removed,
         Err(e) => {
@@ -120,4 +136,33 @@ pub async fn evict_doc(app: &AppHandle, project_path: &str, doc_id: &str) -> boo
             false
         }
     }
+}
+
+/// [`evict_doc`] for a record entry whose kind is not known any more.
+pub async fn evict_entry(app: &AppHandle, project_path: &str, id: i64) {
+    for kind in atlas_memory::record::EntryKind::ALL {
+        let doc = super::agent_memory::shared_doc_id(kind.as_str(), id);
+        evict_doc(app, project_path, &doc).await;
+    }
+}
+
+/// Drop every document that came from the record, after it was cleared.
+pub async fn evict_record(app: &AppHandle, project_path: &str) {
+    let registry = app.state::<Arc<MemoryRegistry>>();
+    let engines = registry.engines_of_scope(project_path).await;
+    let evicted = tokio::task::spawn_blocking(move || {
+        engines
+            .iter()
+            .try_for_each(|e| e.evict_prefix("shared:").map(|_| ()))
+    })
+    .await
+    .map_err(anyhow::Error::from)
+    .and_then(|r| r);
+    if let Err(e) = evicted {
+        tracing::warn!(target: "atlas::shared_memory", "cleared memory not evicted: {e:#}");
+        registry.enqueue_index(project_path);
+    }
+    let _ = registry.enqueue(super::memory_indexer::Job::Compact {
+        cwd: project_path.to_string(),
+    });
 }

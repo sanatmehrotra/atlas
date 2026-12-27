@@ -733,17 +733,7 @@ impl SharedMemoryStore {
         let store = store_for(project_path)?;
         store.clear().map_err(|e| format!("{e:#}"))?;
         rebuild_mirror_if_any(&store);
-        let mut kinds: Vec<&str> = [
-            EntryKind::Plan,
-            EntryKind::Decision,
-            EntryKind::FileChanged,
-            EntryKind::Fact,
-            EntryKind::Failure,
-            EntryKind::Architecture,
-        ]
-        .iter()
-        .map(|k| k.as_str())
-        .collect();
+        let mut kinds: Vec<&str> = EntryKind::ALL.iter().map(|k| k.as_str()).collect();
         kinds.push("session");
         self.announce(&store, &kinds);
         Ok(())
@@ -1540,9 +1530,13 @@ pub async fn memory_list_events(
 pub async fn memory_clear_project(
     project_path: String,
     store: State<'_, SharedMemoryStore>,
+    app: tauri::AppHandle,
 ) -> Result<(), String> {
     let store = store.inner().clone();
-    off_main(move || store.clear(&project_path)).await
+    let cwd = project_path.clone();
+    off_main(move || store.clear(&project_path)).await?;
+    super::memory_retrieve::evict_record(&app, &cwd).await;
+    Ok(())
 }
 
 /// Manual structured write — used by tests, the UI, and (later) an agent
@@ -1602,20 +1596,20 @@ pub async fn memory_edit_entry(
 }
 
 /// Forget one entry and erase its text from every table of the record
-/// ("Erase with history"). `false` when there was nothing to erase. The
-/// retrieval index is nudged so relevant memory stops finding it. Recorded
+/// ("Erase with history"). `false` when there was nothing to erase. Its
+/// document leaves the retrieval index before this returns. Recorded
 /// sessions keep their own copy of the conversation; this does not touch them.
 #[tauri::command]
 pub async fn memory_purge_entry(
     project_path: String,
     id: i64,
     store: State<'_, SharedMemoryStore>,
-    registry: State<'_, Arc<super::memory_indexer::MemoryRegistry>>,
+    app: tauri::AppHandle,
 ) -> Result<bool, String> {
     let store = store.inner().clone();
     let cwd = project_path.clone();
     let erased = off_main(move || store.purge_entry(&project_path, id)).await?;
-    registry.enqueue_index(&cwd);
+    super::memory_retrieve::evict_entry(&app, &cwd, id).await;
     Ok(erased)
 }
 
@@ -1696,19 +1690,19 @@ pub async fn memory_entry_provenance(
     .await
 }
 
-/// Forget (delete) one entry. `false` when it was already gone. The
-/// retrieval index is nudged so relevant memory stops finding it.
+/// Forget (delete) one entry. `false` when it was already gone. Its document
+/// leaves the retrieval index before this returns.
 #[tauri::command]
 pub async fn memory_forget_entry(
     project_path: String,
     id: i64,
     store: State<'_, SharedMemoryStore>,
-    registry: State<'_, Arc<super::memory_indexer::MemoryRegistry>>,
+    app: tauri::AppHandle,
 ) -> Result<bool, String> {
     let store = store.inner().clone();
     let cwd = project_path.clone();
     let gone = off_main(move || store.forget_entry(&project_path, id)).await?;
-    registry.enqueue_index(&cwd);
+    super::memory_retrieve::evict_entry(&app, &cwd, id).await;
     Ok(gone)
 }
 
@@ -1948,9 +1942,13 @@ pub async fn memory_promote(
     project_path: String,
     id: i64,
     store: State<'_, SharedMemoryStore>,
+    registry: State<'_, Arc<super::memory_indexer::MemoryRegistry>>,
 ) -> Result<bool, String> {
     let store = store.inner().clone();
-    off_main(move || store.promote(&project_path, id)).await
+    let cwd = project_path.clone();
+    let changed = off_main(move || store.promote(&project_path, id)).await?;
+    registry.record_changed(&cwd);
+    Ok(changed)
 }
 
 /// Dismiss memories from the Review tab: archived, kept in history.
@@ -1959,9 +1957,13 @@ pub async fn memory_archive(
     project_path: String,
     ids: Vec<i64>,
     store: State<'_, SharedMemoryStore>,
+    registry: State<'_, Arc<super::memory_indexer::MemoryRegistry>>,
 ) -> Result<usize, String> {
     let store = store.inner().clone();
-    off_main(move || store.archive(&project_path, &ids)).await
+    let cwd = project_path.clone();
+    let changed = off_main(move || store.archive(&project_path, &ids)).await?;
+    registry.record_changed(&cwd);
+    Ok(changed)
 }
 
 /// Merge near-duplicates into `keep` from the Review tab.
@@ -1971,9 +1973,13 @@ pub async fn memory_merge(
     keep: i64,
     drop: Vec<i64>,
     store: State<'_, SharedMemoryStore>,
+    registry: State<'_, Arc<super::memory_indexer::MemoryRegistry>>,
 ) -> Result<usize, String> {
     let store = store.inner().clone();
-    off_main(move || store.merge(&project_path, keep, &drop)).await
+    let cwd = project_path.clone();
+    let changed = off_main(move || store.merge(&project_path, keep, &drop)).await?;
+    registry.record_changed(&cwd);
+    Ok(changed)
 }
 
 /// Settle a contradiction from the Review tab: `keep` is `a`, `b` or `both`.
@@ -1984,9 +1990,13 @@ pub async fn memory_resolve_conflict(
     b: i64,
     keep: String,
     store: State<'_, SharedMemoryStore>,
+    registry: State<'_, Arc<super::memory_indexer::MemoryRegistry>>,
 ) -> Result<bool, String> {
     let store = store.inner().clone();
-    off_main(move || store.resolve_conflict(&project_path, a, b, &keep)).await
+    let cwd = project_path.clone();
+    let changed = off_main(move || store.resolve_conflict(&project_path, a, b, &keep)).await?;
+    registry.record_changed(&cwd);
+    Ok(changed)
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
@@ -2433,11 +2443,12 @@ mod tests {
                 vec!["session".to_string()],
                 [
                     "plan",
-                    "decision",
                     "file_changed",
+                    "decision",
                     "fact",
                     "failure",
                     "architecture",
+                    "preference",
                     "session"
                 ]
                 .map(String::from)
