@@ -1057,7 +1057,6 @@ pub fn run() {
             commands::shared_memory::memory_query,
             commands::shared_memory::memory_list_events,
             commands::shared_memory::memory_clear_project,
-            commands::shared_memory::memory_append_event,
             commands::shared_memory::memory_list_entries,
             commands::shared_memory::memory_edit_entry,
             commands::shared_memory::memory_forget_entry,

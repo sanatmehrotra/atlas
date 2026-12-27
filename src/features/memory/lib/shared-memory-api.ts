@@ -257,22 +257,6 @@ export const sharedMemory = {
    *  Returns how many were written. */
   confirmClaudeImport: (projectPath: string, ids: string[], offeredIds: string[]) =>
     invoke<number>("memory_claude_import_confirm", { projectPath, ids, offeredIds }),
-  appendEvent: (
-    projectPath: string,
-    agent: string,
-    sessionId: string,
-    kind: EventKind,
-    key: string | null,
-    payload: Record<string, unknown>,
-  ) =>
-    invoke<number>("memory_append_event", {
-      projectPath,
-      agent,
-      sessionId,
-      kind,
-      key,
-      payload,
-    }),
 };
 
 /** Where the project's memory mirror is written in its repo, or `null` when

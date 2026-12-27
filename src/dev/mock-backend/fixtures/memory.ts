@@ -1441,7 +1441,6 @@ export interface MemoryResponses {
   memory_get_state: SharedState;
   memory_list_events: MemoryEvent[];
   memory_query: MemoryEvent[];
-  memory_append_event: number;
   memory_clear_project: Unit;
   memory_list_entries: MemoryEntry[];
   memory_edit_entry: MemoryEntry;
@@ -1555,22 +1554,6 @@ export const memoryHandlers: TypedHandlers<MemoryResponses> = {
           .includes(needle),
       )
       .slice(0, Number(limit ?? 20));
-  },
-  memory_append_event: ({ projectPath, agent, sessionId, kind, key, payload }): number => {
-    const path = String(projectPath);
-    const events = eventsFor(path);
-    const event: MemoryEvent = {
-      seq: (events.length ? events[events.length - 1].seq : 0) + 1,
-      ts: Date.now(),
-      agent: String(agent),
-      sessionId: String(sessionId),
-      kind: kind as EventKind,
-      // Rust stores a keyless event as the empty string, never null.
-      key: key == null ? "" : String(key),
-      payload: (payload ?? {}) as Record<string, unknown>,
-    };
-    eventLog.set(path, [...events, event]);
-    return event.seq;
   },
   memory_clear_project: ({ projectPath }): null => {
     eventLog.set(String(projectPath), []);

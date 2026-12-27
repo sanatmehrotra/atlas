@@ -1539,34 +1539,6 @@ pub async fn memory_clear_project(
     Ok(())
 }
 
-/// Manual structured write — used by tests, the UI, and (later) an agent
-/// write-tool. `kind` must be a snake_case [`EventKind`].
-#[tauri::command]
-pub async fn memory_append_event(
-    project_path: String,
-    agent: String,
-    session_id: String,
-    kind: EventKind,
-    key: Option<String>,
-    payload: serde_json::Value,
-    store: State<'_, SharedMemoryStore>,
-) -> Result<u64, String> {
-    let store = store.inner().clone();
-    off_main(move || {
-        store.append_event(
-            &project_path,
-            RawEvent {
-                agent,
-                session_id,
-                kind,
-                key: key.unwrap_or_default(),
-                payload,
-            },
-        )
-    })
-    .await
-}
-
 /// Every entry with its provenance and confidence — the Shared tab's
 /// Memories view.
 #[tauri::command]
