@@ -95,8 +95,8 @@ describe("which agents use memory", () => {
       name: "Agents and memory since Atlas started",
     });
     const rows = within(strip).getAllByRole("listitem");
-    expect(rows[0].textContent).toContain("read it in 2 of 3 sessions, saved 1");
-    expect(rows[1].textContent).toContain("hasn't read it, saved nothing");
+    expect(rows[0].textContent).toContain("read memory in 2 of 3 sessions, saved 1");
+    expect(rows[1].textContent).toContain("hasn't read memory, saved nothing");
     expect(tauri.invoke).toHaveBeenCalledWith("memory_agent_use", { projectPath: "/repo" });
   });
 
@@ -111,7 +111,7 @@ describe("which agents use memory", () => {
   it("says a single or complete reading plainly", () => {
     const text = (sessions: number, read: number, saved: number) =>
       agentUseText({ agent: "x", sessions, read, saved });
-    expect(text(1, 1, 0)).toBe("read it, saved nothing");
-    expect(text(3, 3, 4)).toBe("read it in all 3 sessions, saved 4");
+    expect(text(1, 1, 0)).toBe("read memory, saved nothing");
+    expect(text(3, 3, 4)).toBe("read memory in all 3 sessions, saved 4");
   });
 });

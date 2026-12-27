@@ -105,16 +105,16 @@ export function provenanceLine(p: Provenance): string {
   return `From ${p.source} · ${date}`;
 }
 
-/** What one agent did with memory, in words: "read it in 2 of 3 sessions,
+/** What one agent did with memory, in words: "read memory in 2 of 3 sessions,
  *  saved 4". */
 export function agentUseText({ sessions, read, saved }: AgentUse): string {
   const reads =
     read === 0
-      ? "hasn't read it"
+      ? "hasn't read memory"
       : read < sessions
-        ? `read it in ${read} of ${sessions} sessions`
+        ? `read memory in ${read} of ${sessions} sessions`
         : sessions === 1
-          ? "read it"
-          : `read it in all ${sessions} sessions`;
+          ? "read memory"
+          : `read memory in all ${sessions} sessions`;
   return `${reads}, ${saved === 0 ? "saved nothing" : `saved ${saved}`}`;
 }
