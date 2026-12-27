@@ -300,7 +300,29 @@ async fn collect_corpus_inner(project_path: &str) -> Vec<MemoryDoc> {
             .unwrap_or_default(),
     );
 
-    docs
+    tokio::task::spawn_blocking(move || {
+        docs.iter_mut().for_each(redact_doc);
+        docs
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// Take secrets out of a document before it is indexed or briefed. Another
+/// tool wrote it for itself (Claude's memory files, a Codex thread, a note),
+/// and `memory_search` and the briefing hand it to every agent on the
+/// project, so to every one of their vendors. What Atlas records itself is
+/// redacted as it is written.
+fn redact_doc(doc: &mut MemoryDoc) {
+    if doc.source == "shared" {
+        return;
+    }
+    for field in [&mut doc.title, &mut doc.summary, &mut doc.text] {
+        let redacted = atlas_redact::redact(field);
+        if redacted.changed() {
+            *field = redacted.text;
+        }
+    }
 }
 
 /// Agents whose sessions are already indexed by a dedicated, richer reader —
@@ -1055,5 +1077,32 @@ mod tests {
     #[test]
     fn a_missing_file_reads_as_absent() {
         assert!(read_without_injected_context(&scratch().join("nope.md")).is_none());
+    }
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::*;
+
+    /// Claude keeps its memory files for itself, unredacted. What goes into
+    /// the index, and so to every other agent, must not carry a credential.
+    #[test]
+    fn a_secret_in_another_tools_file_is_not_indexed() {
+        let key = format!("AKIA{}", "IOSFODNN7EXAMPLE");
+        let mut doc = MemoryDoc {
+            id: "claude:deploy.md".into(),
+            title: "Deploy".into(),
+            summary: format!("uses {key}"),
+            kind: "project".into(),
+            source: "claude".into(),
+            file_path: None,
+            timestamp_ms: 0,
+            text: format!("Deploy with {key} from the CI role."),
+            aliases: vec![],
+            links: vec![],
+        };
+        redact_doc(&mut doc);
+        assert!(!doc.text.contains(&key) && !doc.summary.contains(&key));
+        assert!(doc.text.contains("from the CI role"), "{}", doc.text);
     }
 }
