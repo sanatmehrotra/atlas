@@ -1173,16 +1173,16 @@ impl SharedMemoryStore {
             .map_err(e)?;
         let (merges, _) = atlas_memory::consolidate::proposals(&store).map_err(e)?;
         let mut conflicts = Vec::new();
-        for (a, b) in store.links(record::LINK_CONTRADICTS).map_err(e)? {
+        // Every pair that marks a memory as in conflict is listed, a candidate
+        // side included: this is the only place the user can settle it.
+        for (a, b) in store.open_conflicts().map_err(e)? {
             let (Some(a), Some(b)) = (store.peek(a).map_err(e)?, store.peek(b).map_err(e)?) else {
                 continue;
             };
-            if a.state == record::State::Active && b.state == record::State::Active {
-                conflicts.push(ConflictPair {
-                    a: a.into(),
-                    b: b.into(),
-                });
-            }
+            conflicts.push(ConflictPair {
+                a: a.into(),
+                b: b.into(),
+            });
         }
         let mut dreams = Vec::new();
         for (id, op) in store
@@ -1817,7 +1817,8 @@ pub struct ExportPreview {
 fn export_plan(project_path: &str, ids: &[i64]) -> Result<ExportPreview, String> {
     let store = store_for(project_path)?;
     let mut entries = Vec::new();
-    let files = atlas_memory::citation::FileResolver::new(store.root());
+    let files =
+        atlas_memory::citation::FileResolver::with_worktrees(store.root(), store.scope_dirs());
     let mut stale = Vec::new();
     let mut unconfirmed = Vec::new();
     for id in ids {
@@ -2562,8 +2563,8 @@ mod tests {
             (fact.source.as_str(), fact.agent.as_str(), fact.confidence),
             ("import:claude", "", 0.7)
         );
-        // Newest write first.
-        assert_eq!(entries[0].content, "Mocking the DB hid a migration bug");
+        // Newest write first: the import, though stamped earlier, landed last.
+        assert_eq!(entries[0].content, "Prefers small PRs");
 
         let json = serde_json::to_value(&failure).unwrap();
         for field in [
@@ -2905,6 +2906,43 @@ mod tests {
             record::State::Archived
         );
         assert!(store.links(record::LINK_CONTRADICTS).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&p);
+    }
+
+    /// A conflict with an unconfirmed memory was marked on both and listed
+    /// nowhere; one whose other side was dismissed stayed marked for good.
+    #[test]
+    fn a_conflict_is_listed_while_both_sides_stand_and_gone_when_one_does_not() {
+        let p = temp_project("one-sided");
+        let memory = SharedMemoryStore::default();
+        let w = Writer {
+            agent: "codex".into(),
+            session_id: "s1".into(),
+        };
+        let write = |content: &str| {
+            memory
+                .remember(&p, &w, EntryKind::Decision, content, "", None, &[])
+                .unwrap()
+                .entry
+                .id
+        };
+        let (tabs, spaces) = (write("Indent with tabs"), write("Use two spaces for YAML"));
+        let store = store_for(&p).unwrap();
+        store
+            .link(tabs, spaces, record::LINK_CONTRADICTS, 1, "atlas")
+            .unwrap();
+        memory
+            .feedback(&p, spaces, record::Verdict::Stale, "", &w)
+            .unwrap();
+        assert_eq!(
+            store.peek(spaces).unwrap().unwrap().state,
+            record::State::Candidate
+        );
+        assert_eq!(memory.review(&p).unwrap().conflicts.len(), 1);
+
+        memory.archive(&p, &[spaces]).unwrap();
+        assert!(memory.review(&p).unwrap().conflicts.is_empty());
+        assert!(store.open_conflicts().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&p);
     }
 }
