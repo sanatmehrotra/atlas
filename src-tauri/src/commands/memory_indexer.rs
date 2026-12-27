@@ -18,6 +18,7 @@
 //! async runtime / blocking pool; the FS watcher coalesces bursts via a ~2s
 //! debounce into a single `IndexCorpus` per project.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -105,55 +106,46 @@ pub struct HealthStatus {
 /// panel re-reads `memory_health_status` on it.
 pub const MEMORY_HEALTH_EVENT: &str = "atlas:memory-health";
 
-/// `cwd`-keyed owner of every open project's [`MemoryEngine`] plus its FS watcher.
-/// Stored as a Tauri managed `State<Arc<MemoryRegistry>>`.
-pub struct MemoryRegistry {
-    /// One engine per project root, shared (read by retrieve, written by indexer).
-    engines: DashMap<String, Arc<MemoryEngine>>,
-    /// Keep each project's `notify` watcher alive (dropping it stops watching).
-    watchers: DashMap<String, notify::RecommendedWatcher>,
-    /// Producer end of the indexer's bounded queue.
-    job_tx: mpsc::Sender<Job>,
-    /// Debounce coalesce window (overridable in tests).
-    debounce_window: Duration,
-    /// The shared on-device MiniLM provider, loaded **once** and reused by BOTH
-    /// the indexer (write path) and retrieve (read path) so the model never loads
-    /// twice. `None` until the first successful load; a failed load (model not yet
-    /// downloaded) leaves it `None` so a later call retries.
-    provider: tokio::sync::Mutex<Option<Arc<MiniLmProvider>>>,
-    /// Jobs that did not fit the queue, retried by the worker after its next
-    /// job instead of being lost.
+/// The producer end of the indexer's bounded queue, shared by the registry and
+/// each project's watcher.
+struct JobQueue {
+    tx: mpsc::Sender<Job>,
+    /// Jobs that did not fit, retried by the worker after its next job
+    /// instead of being lost.
     overflow: parking_lot::Mutex<Vec<Job>>,
-    /// The last health pass per project.
-    health: DashMap<String, HealthStatus>,
-    /// When each project's sessions were last scanned for a lost end pass
-    /// ([`queue_catch_up`]).
-    catch_up_scanned: DashMap<String, std::time::Instant>,
+    /// Projects with an `IndexCorpus` queued and not yet started. A pass reads
+    /// the whole corpus when it runs, so a second one queued behind it would
+    /// only do the same work again.
+    index_queued: parking_lot::Mutex<HashSet<String>>,
 }
 
-impl MemoryRegistry {
-    /// Build a registry feeding `job_tx` (the [`MemoryIndexer`] holds the matching
-    /// receiver). Uses the default 2s debounce window.
-    pub fn new(job_tx: mpsc::Sender<Job>) -> Self {
+impl JobQueue {
+    fn new(tx: mpsc::Sender<Job>) -> Self {
         Self {
-            engines: DashMap::new(),
-            watchers: DashMap::new(),
-            job_tx,
-            debounce_window: DEBOUNCE_WINDOW,
-            provider: tokio::sync::Mutex::new(None),
+            tx,
             overflow: parking_lot::Mutex::new(Vec::new()),
-            health: DashMap::new(),
-            catch_up_scanned: DashMap::new(),
+            index_queued: parking_lot::Mutex::new(HashSet::new()),
         }
+    }
+
+    /// Queue `job`, unless it is an index pass this project already has
+    /// waiting. Never blocks.
+    fn send(&self, job: Job) {
+        if let Job::IndexCorpus { cwd } = &job {
+            if !self.index_queued.lock().insert(cwd.clone()) {
+                return;
+            }
+        }
+        self.push(job);
     }
 
     /// Queue `job`; when the queue is full, remember it for the worker to
     /// retry after its next job. Extraction jobs are logged and dropped
     /// instead: their turns are a snapshot that can't be recomputed later,
     /// and the session's end pass still covers them.
-    fn send_or_remember(&self, job: Job) {
+    fn push(&self, job: Job) {
         use tokio::sync::mpsc::error::TrySendError;
-        match self.job_tx.try_send(job) {
+        match self.tx.try_send(job) {
             Ok(()) => {}
             Err(TrySendError::Full(job)) => match job {
                 Job::ExtractSession { .. }
@@ -176,9 +168,55 @@ impl MemoryRegistry {
         }
     }
 
-    /// The jobs that did not fit, once (the worker re-queues them).
-    pub fn take_overflow(&self) -> Vec<Job> {
-        std::mem::take(&mut *self.overflow.lock())
+    /// Queue again the jobs that did not fit.
+    fn retry_overflow(&self) {
+        let waiting = std::mem::take(&mut *self.overflow.lock());
+        for job in waiting {
+            self.push(job);
+        }
+    }
+
+    /// `cwd`'s index pass is starting: a change from here on needs another.
+    fn index_started(&self, cwd: &str) {
+        self.index_queued.lock().remove(cwd);
+    }
+}
+
+/// `cwd`-keyed owner of every open project's [`MemoryEngine`] plus its FS watcher.
+/// Stored as a Tauri managed `State<Arc<MemoryRegistry>>`.
+pub struct MemoryRegistry {
+    /// One engine per project root, shared (read by retrieve, written by indexer).
+    engines: DashMap<String, Arc<MemoryEngine>>,
+    /// Keep each project's `notify` watcher alive (dropping it stops watching).
+    watchers: DashMap<String, notify::RecommendedWatcher>,
+    queue: Arc<JobQueue>,
+    /// Debounce coalesce window (overridable in tests).
+    debounce_window: Duration,
+    /// The shared on-device MiniLM provider, loaded **once** and reused by BOTH
+    /// the indexer (write path) and retrieve (read path) so the model never loads
+    /// twice. `None` until the first successful load; a failed load (model not yet
+    /// downloaded) leaves it `None` so a later call retries.
+    provider: tokio::sync::Mutex<Option<Arc<MiniLmProvider>>>,
+    /// The last health pass per project.
+    health: DashMap<String, HealthStatus>,
+    /// When each project's sessions were last scanned for a lost end pass
+    /// ([`queue_catch_up`]).
+    catch_up_scanned: DashMap<String, std::time::Instant>,
+}
+
+impl MemoryRegistry {
+    /// Build a registry feeding `job_tx` (the [`MemoryIndexer`] holds the matching
+    /// receiver). Uses the default 2s debounce window.
+    pub fn new(job_tx: mpsc::Sender<Job>) -> Self {
+        Self {
+            engines: DashMap::new(),
+            watchers: DashMap::new(),
+            queue: Arc::new(JobQueue::new(job_tx)),
+            debounce_window: DEBOUNCE_WINDOW,
+            provider: tokio::sync::Mutex::new(None),
+            health: DashMap::new(),
+            catch_up_scanned: DashMap::new(),
+        }
     }
 
     /// Every project with an open engine.
@@ -257,13 +295,13 @@ impl MemoryRegistry {
             // Cold index on open, one global-promotion pass (it only reads the
             // record's Facts and the small global ledger), then a health pass.
             // A full queue keeps them for retry.
-            self.send_or_remember(Job::IndexCorpus {
+            self.queue.send(Job::IndexCorpus {
                 cwd: cwd.to_string(),
             });
-            self.send_or_remember(Job::Compact {
+            self.queue.send(Job::Compact {
                 cwd: cwd.to_string(),
             });
-            self.send_or_remember(Job::Health {
+            self.queue.send(Job::Health {
                 cwd: cwd.to_string(),
             });
         }
@@ -287,10 +325,10 @@ impl MemoryRegistry {
     /// caller — the IPC thread must never block on indexing. `Err` only when
     /// the indexer has stopped.
     pub fn enqueue(&self, job: Job) -> Result<(), String> {
-        if self.job_tx.is_closed() {
+        if self.queue.tx.is_closed() {
             return Err("indexer queue: closed".into());
         }
-        self.send_or_remember(job);
+        self.queue.send(job);
         Ok(())
     }
 
@@ -300,7 +338,7 @@ impl MemoryRegistry {
     /// `debug` log (a later FS-watcher tick or `force_reindex` re-enqueues);
     /// a closed queue (app shutting down) is likewise a silent drop.
     pub fn enqueue_index(&self, cwd: &str) {
-        self.send_or_remember(Job::IndexCorpus {
+        self.queue.send(Job::IndexCorpus {
             cwd: cwd.to_string(),
         });
     }
@@ -348,7 +386,7 @@ impl MemoryRegistry {
 
         tauri::async_runtime::spawn(debounce_loop(
             sig_rx,
-            self.job_tx.clone(),
+            self.queue.clone(),
             cwd.to_string(),
             self.debounce_window,
         ));
@@ -437,7 +475,7 @@ fn is_corpus_path(path: &Path) -> bool {
 /// `window`, then enqueues exactly one job. N rapid events → 1 job.
 async fn debounce_loop(
     mut sig_rx: mpsc::Receiver<()>,
-    job_tx: mpsc::Sender<Job>,
+    queue: Arc<JobQueue>,
     cwd: String,
     window: Duration,
 ) {
@@ -458,7 +496,7 @@ async fn debounce_loop(
                 Err(_) => break, // quiet for `window` → flush
             }
         }
-        let _ = job_tx.try_send(Job::IndexCorpus { cwd: cwd.clone() });
+        queue.send(Job::IndexCorpus { cwd: cwd.clone() });
         if channel_closed {
             return;
         }
@@ -492,9 +530,7 @@ impl MemoryIndexer {
             } else {
                 lanes.index(work);
             }
-            for retry in registry.take_overflow() {
-                registry.send_or_remember(retry);
-            }
+            registry.queue.retry_overflow();
         }
     }
 }
@@ -541,6 +577,7 @@ impl Lanes {
 async fn handle(app: &AppHandle, registry: &MemoryRegistry, job: Job) {
     match job {
         Job::IndexCorpus { cwd } => {
+            registry.queue.index_started(&cwd);
             // Shared provider — loaded once, reused by retrieve too. Without
             // it the pass indexes words alone.
             let prov = registry.provider(app).await;
@@ -729,7 +766,7 @@ async fn health_one(app: &AppHandle, registry: &MemoryRegistry, cwd: &str) -> Re
     let dreams = super::project_settings::effective_settings_for(app, std::path::Path::new(cwd))
         .is_some_and(|settings| settings.memory_dreams);
     if dreams {
-        registry.send_or_remember(Job::Dream {
+        registry.queue.send(Job::Dream {
             cwd: cwd.to_string(),
         });
     }
@@ -936,7 +973,7 @@ async fn queue_catch_up(app: &AppHandle, registry: &MemoryRegistry, cwd: &str, n
     .await
     .unwrap_or_default();
     for writer in lost {
-        registry.send_or_remember(Job::CatchUpExtraction {
+        registry.queue.send(Job::CatchUpExtraction {
             cwd: cwd.to_string(),
             writer,
         });
@@ -1199,16 +1236,30 @@ mod tests {
         registry.enqueue_index("/proj/a");
         registry.enqueue_index("/proj/b"); // queue full
         assert!(matches!(job_rx.try_recv(), Ok(Job::IndexCorpus { cwd }) if cwd == "/proj/a"));
-        let retried: Vec<String> = registry
-            .take_overflow()
-            .into_iter()
-            .filter_map(|j| match j {
-                Job::IndexCorpus { cwd } => Some(cwd),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(retried, ["/proj/b"]);
-        assert!(registry.take_overflow().is_empty(), "taken once");
+        registry.queue.retry_overflow();
+        assert!(matches!(job_rx.try_recv(), Ok(Job::IndexCorpus { cwd }) if cwd == "/proj/b"));
+        registry.queue.retry_overflow();
+        assert!(job_rx.try_recv().is_err(), "retried once");
+    }
+
+    /// Every finished turn and file change asks for an index pass. One waiting
+    /// pass covers them all; one that has started does not, since the change
+    /// may have come after it read the corpus.
+    #[test]
+    fn index_passes_waiting_for_the_same_project_are_one() {
+        let (job_tx, mut job_rx) = mpsc::channel::<Job>(8);
+        let registry = MemoryRegistry::with_window(job_tx, Duration::from_millis(50));
+        for _ in 0..5 {
+            registry.enqueue_index("/proj/a");
+        }
+        registry.enqueue_index("/proj/b");
+        assert!(matches!(job_rx.try_recv(), Ok(Job::IndexCorpus { cwd }) if cwd == "/proj/a"));
+        assert!(matches!(job_rx.try_recv(), Ok(Job::IndexCorpus { cwd }) if cwd == "/proj/b"));
+        assert!(job_rx.try_recv().is_err());
+
+        registry.queue.index_started("/proj/a");
+        registry.enqueue_index("/proj/a");
+        assert!(matches!(job_rx.try_recv(), Ok(Job::IndexCorpus { cwd }) if cwd == "/proj/a"));
     }
 
     /// An extraction job that doesn't fit is dropped with a warning: its
@@ -1228,7 +1279,7 @@ mod tests {
                 writer,
             })
             .unwrap();
-        assert!(registry.take_overflow().is_empty());
+        assert!(registry.queue.overflow.lock().is_empty());
     }
 
     /// A slow extraction (a gateway call can take 60 s) must not hold up the
@@ -1275,7 +1326,12 @@ mod tests {
         let (job_tx, mut job_rx) = mpsc::channel::<Job>(16);
         let window = Duration::from_millis(80);
 
-        let handle = tokio::spawn(debounce_loop(sig_rx, job_tx, "/proj/a".to_string(), window));
+        let handle = tokio::spawn(debounce_loop(
+            sig_rx,
+            Arc::new(JobQueue::new(job_tx)),
+            "/proj/a".to_string(),
+            window,
+        ));
 
         // Fire a burst well within the window.
         for _ in 0..20 {
