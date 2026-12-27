@@ -1444,6 +1444,9 @@ async fn an_acp_agent_is_offered_the_stdio_bridge() {
     assert_eq!(name, MEMORY_SERVER_NAME);
     assert_eq!(Some(url), host.url_at(MCP_PATH));
     assert!(host.tokens().grant(&token).is_some(), "a live token");
+    // Told to use it outside the server's own instructions too, which an
+    // agent may not act on.
+    assert_eq!(offer.guidance(), Some(super::tools::GUIDANCE));
 }
 
 /// The in-process agent keeps HTTP, its token in the header it reads from
@@ -1498,7 +1501,9 @@ async fn the_bridge_forwards_and_keeps_the_session() {
 async fn with_sharing_off_nothing_is_offered() {
     let host = running_host(Arc::new(|_| false)).await;
     let offers = SessionOffers::new(host);
-    assert_eq!(offered(&offers.offer(&request(true, "/p", None))), None);
+    let offer = offers.offer(&request(true, "/p", None));
+    assert_eq!(offered(&offer), None);
+    assert_eq!(offer.guidance(), None, "nor told about");
 }
 
 #[test]

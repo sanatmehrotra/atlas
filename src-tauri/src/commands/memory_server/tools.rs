@@ -64,6 +64,15 @@ decide something, find a gotcha or hit a dead end.
     };
 }
 
+/// The routine again, outside the MCP instructions: as the session's system
+/// prompt, or as a note behind its first message where the agent takes none
+/// (ADR-0010). Codex does not act on a server's instructions alone: 0 of 3
+/// runs read memory with them, 3 of 3 with this.
+pub const GUIDANCE: &str = concat!(
+    "This repository has a shared memory, kept by Atlas and served by the `atlas_memory` tools.\n",
+    routine!(),
+);
+
 /// What the server tells every agent about itself: the protocol for a memory
 /// nothing pushes. An agent shows it to its model as the server's instructions.
 pub const INSTRUCTIONS: &str = concat!(
@@ -1550,5 +1559,6 @@ pub fn tenant(tools: MemoryTools) -> Tenant {
     let gate = tools.gate.clone();
     Tenant::new(MEMORY_SERVER_NAME, MCP_PATH, tools)
         .advertising(crate::commands::tool_servers::tool_names(&tools_list()))
+        .guiding(GUIDANCE)
         .gated_by(gate, "shared memory is off for this project")
 }
