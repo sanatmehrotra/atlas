@@ -696,8 +696,7 @@ impl OutboundMiddleware<SessionDeltaEnvelope> for MemoryIngestMiddleware {
             // emit thread — by the time the queue reaches the job the session
             // may be gone, and its end pass needs these turns — then queued:
             // the extractor applies the gates (about twenty turns and three
-            // tool calls since the last pass) and asks the gateway or the
-            // user's BYOK provider.
+            // tool calls since the last pass) and asks the user's provider.
             if let Some(meta) = meta {
                 let app = self.app.clone();
                 tauri::async_runtime::spawn_blocking(move || {
@@ -2625,15 +2624,15 @@ impl PromptHooks for AppPromptHooks {
     }
 }
 
-/// Hard cap on building the briefing's first-look extras (pack + handoff +
-/// summarise) so a slow disk or provider can never stall an agent's briefing.
+/// Hard cap on gathering the briefing's first-look extras (pack + handoff) so
+/// a slow disk can never stall an agent's briefing. Summarising the handoff has
+/// a cap of its own (`memory_summarize`).
 const BOOTSTRAP_BUDGET_SECS: u64 = 8;
 
 /// The first-look extras `memory_briefing` serves beyond the record: the
 /// curated pack from the project's foreign memory files, then the
-/// recent-session handoff. Everything runs inside a single
-/// [`BOOTSTRAP_BUDGET_SECS`] timeout; on elapse the briefing goes out without
-/// them rather than late.
+/// recent-session handoff. Reading them is capped at [`BOOTSTRAP_BUDGET_SECS`];
+/// on elapse the briefing goes out without them rather than late.
 async fn build_bootstrap(
     app: &AppHandle,
     cwd: &str,
@@ -2643,7 +2642,7 @@ async fn build_bootstrap(
     let cwd = cwd.to_string();
     let session_id = session_id.to_string();
 
-    let built = tokio::time::timeout(Duration::from_secs(BOOTSTRAP_BUDGET_SECS), async {
+    let gathered = tokio::time::timeout(Duration::from_secs(BOOTSTRAP_BUDGET_SECS), async {
         // Curated pack (collect_corpus is async + does its own spawn_blocking).
         let project_memory =
             memory_pack::build_memory_pack(&cwd, memory_pack::PACK_MAX_CHARS).await;
@@ -2665,28 +2664,27 @@ async fn build_bootstrap(
             .flatten()
         };
 
-        let recent_session =
-            memory_pack::handoff_block(handoff_raw, &pref, |raw, provider, model| async move {
-                memory_summarize::summarize(app, &raw, &provider, &model).await
-            })
-            .await;
-
-        super::memory_server::Bootstrap {
-            project_memory,
-            recent_session,
-        }
+        (project_memory, handoff_raw)
     })
     .await;
 
-    match built {
-        Ok(bootstrap) => bootstrap,
-        Err(_) => {
-            tracing::warn!(
-                target: "atlas::memory_sharing",
-                "briefing extras exceeded {BOOTSTRAP_BUDGET_SECS}s budget; serving the briefing without the pack and handoff"
-            );
-            super::memory_server::Bootstrap::default()
-        }
+    let Ok((project_memory, handoff_raw)) = gathered else {
+        tracing::warn!(
+            target: "atlas::memory_sharing",
+            "briefing extras exceeded {BOOTSTRAP_BUDGET_SECS}s budget; serving the briefing without the pack and handoff"
+        );
+        return super::memory_server::Bootstrap::default();
+    };
+    // Outside that budget, on its own (`memory_summarize`): a provider that
+    // does not answer costs the summary, and the handoff goes out as written.
+    let recent_session =
+        memory_pack::handoff_block(handoff_raw, &pref, |raw, provider, model| async move {
+            memory_summarize::summarize(app, &raw, &provider, &model).await
+        })
+        .await;
+    super::memory_server::Bootstrap {
+        project_memory,
+        recent_session,
     }
 }
 
