@@ -1358,7 +1358,9 @@ pub fn install_manager(app: &AppHandle) {
             memory.inner().clone(),
             gate,
             memory_clocks,
-            Arc::new(super::memory_server::SessionReads::default()),
+            app.state::<Arc<super::memory_server::MemoryUse>>()
+                .inner()
+                .clone(),
             super::memory_server::Sources {
                 index: Some(index),
                 bootstrap: Some(bootstrap),
@@ -2552,6 +2554,9 @@ impl PromptBooks for AppBooks<'_> {
         self.app
             .state::<SharedMemoryStore>()
             .register_session(session_id, cwd, plugin_id);
+        self.app
+            .state::<Arc<super::memory_server::MemoryUse>>()
+            .worked(plugin_id, session_id, cwd);
     }
 }
 

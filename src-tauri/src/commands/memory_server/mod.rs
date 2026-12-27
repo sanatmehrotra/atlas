@@ -26,17 +26,19 @@ mod briefing;
 #[cfg(test)]
 mod tests;
 mod tools;
+mod usage;
 
 // The module's surface. The app builds `MemoryTools` from the source types
 // and registers `tenant` on the tool server host; the rest is reached by the
 // tests.
 #[allow(unused_imports)]
-pub use briefing::{SessionClocks, SessionReads};
+pub use briefing::SessionClocks;
 #[allow(unused_imports)]
 pub use tools::{
     tenant, Bootstrap, BootstrapSource, IndexDoc, IndexEvict, IndexSearch, MemoryTools,
     INSTRUCTIONS,
 };
+pub use usage::*;
 
 /// Where the service is mounted on the tool-server listener.
 pub const MCP_PATH: &str = "/mcp";

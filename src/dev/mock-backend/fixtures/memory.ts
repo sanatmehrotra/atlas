@@ -34,6 +34,7 @@ import type { HealthStatus } from "@/features/memory/lib/use-memory-health";
 import type { SessionWrite } from "@/features/memory/lib/use-session-memory-writes";
 import type { SummarizerPref } from "@/features/memory/lib/memory-sharing-api";
 import type {
+  AgentUse,
   ClaudeImportPreview,
   EventKind,
   MemoryEntry,
@@ -1441,6 +1442,7 @@ export interface MemoryResponses {
   memory_extraction_paused: null;
   memory_get_state: SharedState;
   memory_list_events: MemoryEvent[];
+  memory_agent_use: AgentUse[];
   memory_query: MemoryEvent[];
   memory_clear_project: Unit;
   memory_list_entries: MemoryEntry[];
@@ -1544,6 +1546,14 @@ export const memoryHandlers: TypedHandlers<MemoryResponses> = {
   // ── shared cross-agent memory ────────────────────────────────────────────
   memory_get_state: ({ projectPath }): SharedState => foldEvents(eventsFor(String(projectPath))),
   memory_list_events: ({ projectPath }): MemoryEvent[] => eventsFor(String(projectPath)),
+  memory_agent_use: ({ projectPath }): AgentUse[] =>
+    String(projectPath) === MOCK_PROJECT.path
+      ? [
+          { agent: "claude-acp", sessions: 3, read: 3, saved: 4 },
+          { agent: "codex-acp", sessions: 3, read: 2, saved: 1 },
+          { agent: "opencode", sessions: 1, read: 0, saved: 0 },
+        ]
+      : [],
   memory_query: ({ projectPath, query, limit }): MemoryEvent[] => {
     const needle = String(query ?? "")
       .trim()

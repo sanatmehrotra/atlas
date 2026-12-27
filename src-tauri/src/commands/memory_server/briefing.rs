@@ -21,7 +21,7 @@
 //! a store; the two `read_*` functions are the only ones that touch SQLite
 //! (blocking — callers run them off the async runtime).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use atlas_memory::citation::{Citation, Validity};
 use atlas_memory::record::{Entry, EntryKind, Origin, RecordStore, Source, State};
@@ -68,7 +68,7 @@ pub(super) const DURABLE_KINDS: [EntryKind; 4] = [
 ///
 /// Deliberately still only the clock (ADR-0010 defines it as exactly that).
 /// Whether a session read memory *at all* is a different question with a
-/// different answer, and lives in [`SessionReads`].
+/// different answer, and lives in [`MemoryUse`](super::MemoryUse).
 #[derive(Default)]
 pub struct SessionClocks(Mutex<HashMap<(String, String), i64>>);
 
@@ -96,33 +96,6 @@ impl SessionClocks {
 
 fn key(agent: &str, session_id: &str) -> (String, String) {
     (agent.to_string(), session_id.to_string())
-}
-
-/// Which sessions have read shared memory.
-///
-/// Separate from [`SessionClocks`] because it answers a different question.
-/// The clock moves only on a briefing or a changes call, so a session that
-/// answered perfectly well from `memory_search` has no clock at all — and
-/// reading "never looked" off the clock would accuse an agent of ignoring
-/// memory it had just used. Every read counts here, and writes do not:
-/// recording a fact is not looking at what was already there.
-#[derive(Default)]
-pub struct SessionReads {
-    read: Mutex<HashSet<String>>,
-}
-
-impl SessionReads {
-    /// Record that `session_id` read memory, by whichever tool.
-    pub fn read(&self, session_id: &str) {
-        self.read.lock().insert(session_id.to_string());
-    }
-
-    /// Whether `session_id` has read memory at all. Asserted by the tests
-    /// that pin "writing is not reading"; nothing in the app asks any more.
-    #[cfg(test)]
-    pub fn has_read(&self, session_id: &str) -> bool {
-        self.read.lock().contains(session_id)
-    }
 }
 
 // ── Ranking ──────────────────────────────────────────────────────────────────

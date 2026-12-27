@@ -39,8 +39,8 @@ use rmcp::ErrorData as McpError;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::briefing::{self, Checked, SessionClocks, SessionReads};
-use super::{SharingGate, Sources, MCP_PATH, MEMORY_SERVER_NAME};
+use super::briefing::{self, Checked, SessionClocks};
+use super::{MemoryUse, SharingGate, Sources, MCP_PATH, MEMORY_SERVER_NAME};
 use crate::commands::memory_capture::{self, CaptureReader};
 use crate::commands::memory_pack::{Handoff, PackEntry};
 use crate::commands::shared_memory::{self, EvidenceArg, SharedMemoryStore, Writer};
@@ -902,7 +902,7 @@ pub struct MemoryTools {
     memory: SharedMemoryStore,
     gate: SharingGate,
     clocks: Arc<SessionClocks>,
-    reads: Arc<SessionReads>,
+    usage: Arc<MemoryUse>,
     sources: Sources,
 }
 
@@ -911,14 +911,14 @@ impl MemoryTools {
         memory: SharedMemoryStore,
         gate: SharingGate,
         clocks: Arc<SessionClocks>,
-        reads: Arc<SessionReads>,
+        usage: Arc<MemoryUse>,
         sources: Sources,
     ) -> Self {
         Self {
             memory,
             gate,
             clocks,
-            reads,
+            usage,
             sources,
         }
     }
@@ -928,6 +928,9 @@ impl MemoryTools {
         let (agent, session) = (grant.agent.clone(), grant.session_id.clone());
         let cwd = grant.cwd.clone();
         let result = self.dispatch_tool(grant, request).await;
+        if name == "memory_remember" && result.is_error != Some(true) {
+            self.usage.saved(&agent, &session, &cwd);
+        }
         // The briefing and the changes call are how a session looks; every
         // other result says when there is something new to look at, because
         // nothing is pushed and a session working alongside another would
@@ -953,7 +956,7 @@ impl MemoryTools {
         // would be a false accusation. Writes are excluded on purpose — an
         // agent that only recorded a fact has not looked at what was there.
         if READ_TOOLS.contains(&name.as_str()) {
-            self.reads.read(&grant.session_id);
+            self.usage.read(&grant.agent, &grant.session_id, &grant.cwd);
         }
         if !(self.gate)(&grant.cwd) {
             return switched_off(&name);

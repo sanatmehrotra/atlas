@@ -502,6 +502,9 @@ pub fn run() {
         .manage(CliLaunchState::new(initial_project))
         .manage(commands::memory_sharing::MemorySharingState::new())
         .manage(commands::shared_memory::SharedMemoryStore::new())
+        .manage(std::sync::Arc::new(
+            commands::memory_server::MemoryUse::default(),
+        ))
         // Owns the per-Project session stores and the capture worker
         // thread. Managed before `install_manager` runs its pipeline so a
         // delta arriving early finds it.
@@ -1053,6 +1056,7 @@ pub fn run() {
             commands::memory_sharing::memory_from_external_sessions_set,
             commands::memory_sharing::memory_summarizer_get,
             commands::memory_extract::memory_extraction_paused,
+            commands::memory_server::memory_agent_use,
             commands::memory_sharing::memory_summarizer_set,
             commands::shared_memory::memory_get_state,
             commands::shared_memory::memory_query,

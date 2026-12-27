@@ -15,7 +15,7 @@ use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::{RoleClient, ServiceExt};
 use serde_json::{json, Value};
 
-use super::briefing::{rank_index, score, SessionClocks, SessionReads, INDEX_MAX_ENTRIES};
+use super::briefing::{rank_index, score, SessionClocks, INDEX_MAX_ENTRIES};
 use super::tools::{
     tool_names, tools_list, Bootstrap, BootstrapSource, IndexDoc, IndexEvict, IndexSearch,
 };
@@ -61,7 +61,7 @@ pub(super) async fn serve(
             memory,
             gate,
             Arc::new(SessionClocks::default()),
-            Arc::new(SessionReads::default()),
+            Arc::new(MemoryUse::default()),
             sources,
         ))],
     )
@@ -939,14 +939,14 @@ async fn a_search_counts_as_consulting_memory_even_though_it_moves_no_clock() {
     let project = temp_project("consulted-by-search");
     let tokens = Arc::new(SessionTokens::default());
     let clocks = Arc::new(SessionClocks::default());
-    let reads = Arc::new(SessionReads::default());
+    let usage = Arc::new(MemoryUse::default());
     let server = ToolServer::start(
         tokens.clone(),
         &[tenant(MemoryTools::new(
             ticking_memory(),
             always_on(),
             clocks.clone(),
-            reads.clone(),
+            usage.clone(),
             Sources::default(),
         ))],
     )
@@ -959,12 +959,12 @@ async fn a_search_counts_as_consulting_memory_even_though_it_moves_no_clock() {
     .await
     .unwrap();
 
-    assert!(!reads.has_read("s1"), "nothing read yet");
+    assert!(usage.by_agent(|_| true).is_empty(), "nothing read yet");
 
     let (err, _) = call(&client, "memory_search", json!({ "query": "anything" })).await;
     assert!(!err);
 
-    assert!(reads.has_read("s1"), "a search is a read");
+    assert_eq!(usage.by_agent(|_| true)[0].read, 1, "a search is a read");
     assert_eq!(
         clocks.last_look("atlas-agent", "s1"),
         None,
@@ -981,14 +981,14 @@ async fn a_search_counts_as_consulting_memory_even_though_it_moves_no_clock() {
 async fn remembering_something_is_not_consulting_memory() {
     let project = temp_project("write-is-not-read");
     let tokens = Arc::new(SessionTokens::default());
-    let reads = Arc::new(SessionReads::default());
+    let usage = Arc::new(MemoryUse::default());
     let server = ToolServer::start(
         tokens.clone(),
         &[tenant(MemoryTools::new(
             ticking_memory(),
             always_on(),
             Arc::new(SessionClocks::default()),
-            reads.clone(),
+            usage.clone(),
             Sources::default(),
         ))],
     )
@@ -1009,7 +1009,8 @@ async fn remembering_something_is_not_consulting_memory() {
     .await;
     assert!(!err);
 
-    assert!(!reads.has_read("s1"), "writing is not reading");
+    let used = &usage.by_agent(|_| true)[0];
+    assert_eq!((used.read, used.saved), (0, 1), "writing is not reading");
 
     client.cancel().await.ok();
     let _ = std::fs::remove_dir_all(&project);
@@ -1235,7 +1236,7 @@ fn memory_tenant(gate: SharingGate) -> Tenant {
         ticking_memory(),
         gate,
         Arc::new(SessionClocks::default()),
-        Arc::new(SessionReads::default()),
+        Arc::new(MemoryUse::default()),
         Sources::default(),
     ))
 }
@@ -2408,7 +2409,7 @@ async fn a_waiting_changes_call_ends_with_its_session() {
             memory,
             always_on(),
             clocks.clone(),
-            Arc::new(SessionReads::default()),
+            Arc::new(MemoryUse::default()),
             Sources::default(),
         ))],
     )
