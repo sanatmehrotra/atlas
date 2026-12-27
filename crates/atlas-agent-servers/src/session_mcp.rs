@@ -131,6 +131,7 @@ impl AdvertisedTools {
 pub struct SessionMcpOffer {
     servers: Vec<acp::McpServer>,
     advertised: AdvertisedTools,
+    guidance: Option<String>,
     settle: Option<Settle>,
 }
 
@@ -140,6 +141,7 @@ impl SessionMcpOffer {
         Self {
             servers: Vec::new(),
             advertised: AdvertisedTools::none(),
+            guidance: None,
             settle: None,
         }
     }
@@ -153,6 +155,7 @@ impl SessionMcpOffer {
         Self {
             servers,
             advertised: AdvertisedTools::none(),
+            guidance: None,
             settle: Some(Box::new(settle)),
         }
     }
@@ -162,6 +165,22 @@ impl SessionMcpOffer {
     pub fn advertising(mut self, advertised: AdvertisedTools) -> Self {
         self.advertised = advertised;
         self
+    }
+
+    /// What the agent should be told about using these servers, beyond their
+    /// own MCP instructions, which an agent may shorten or never show its
+    /// model. The connection says it the best way the agent supports: see
+    /// [`system_prompt`] and [`first_message_note`].
+    #[must_use]
+    pub fn guided_by(mut self, guidance: impl Into<String>) -> Self {
+        let guidance = guidance.into();
+        self.guidance = (!guidance.trim().is_empty()).then_some(guidance);
+        self
+    }
+
+    /// What the agent should be told about the offered servers.
+    pub fn guidance(&self) -> Option<&str> {
+        self.guidance.as_deref()
     }
 
     pub fn servers(&self) -> &[acp::McpServer] {
@@ -248,6 +267,78 @@ pub fn claude_code_meta(servers: &[acp::McpServer], advertised: &AdvertisedTools
     meta.as_object().cloned().unwrap_or_default()
 }
 
+/// `offer`'s guidance as ACP's `systemPrompt`, added to the agent's own
+/// instructions and never replacing them. `None` for an agent that does not
+/// advertise the capability: ACP forbids sending it then.
+pub fn system_prompt(
+    offer: &SessionMcpOffer,
+    capabilities: &acp::AgentCapabilities,
+) -> Option<acp::SystemPrompt> {
+    capabilities
+        .session_capabilities
+        .system_prompt
+        .as_ref()
+        .and(offer.guidance())
+        .map(|text| acp::SystemPrompt::new(vec![text.into()]))
+}
+
+/// Names the note in [`first_message_note`], and how its text opens, so the
+/// note is recognised when an agent plays the conversation back.
+const NOTE_URI: &str = "atlas://session/note";
+const NOTE_OPENING: &str = "Note from Atlas, the app this session runs in (atlas://session/note). \
+The user did not write it and does not see it.\n";
+
+/// `offer`'s guidance for an agent that takes no `systemPrompt`: an embedded
+/// resource that goes once, behind the user's first message (ADR-0010).
+/// `None` when the agent has the better way, or takes no embedded context.
+pub fn first_message_note(
+    offer: &SessionMcpOffer,
+    capabilities: &acp::AgentCapabilities,
+) -> Option<acp::ContentBlock> {
+    if capabilities.session_capabilities.system_prompt.is_some()
+        || !capabilities.prompt_capabilities.embedded_context
+    {
+        return None;
+    }
+    let text = format!("{NOTE_OPENING}{}", offer.guidance()?);
+    let resource =
+        acp::TextResourceContents::new(text, NOTE_URI).mime_type("text/markdown".to_string());
+    Some(acp::ContentBlock::Resource(
+        acp::EmbeddedResource::new(acp::EmbeddedResourceResource::TextResourceContents(
+            resource,
+        ))
+        .annotations(acp::Annotations::new().audience(vec![acp::Role::Assistant])),
+    ))
+}
+
+/// A user message chunk as an agent sent it back, without Atlas's note. An
+/// agent may return the note as the resource it was, or as text, on its own or
+/// run on after the user's. `None` when nothing of the user's is left.
+pub fn without_note(content: acp::ContentBlock) -> Option<acp::ContentBlock> {
+    match content {
+        acp::ContentBlock::Resource(acp::EmbeddedResource {
+            resource: acp::EmbeddedResourceResource::TextResourceContents(ref text),
+            ..
+        }) if text.uri == NOTE_URI => None,
+        acp::ContentBlock::Text(mut text) => {
+            if let Some(at) = text.text.find(NOTE_OPENING.trim_end()) {
+                // OpenCode heads an attachment's text with its address.
+                let users = text.text[..at].trim_end();
+                let users = users
+                    .strip_suffix(&format!("[{NOTE_URI}]"))
+                    .unwrap_or(users)
+                    .trim_end();
+                text.text.truncate(users.len());
+                if text.text.trim().is_empty() {
+                    return None;
+                }
+            }
+            Some(acp::ContentBlock::Text(text))
+        }
+        other => Some(other),
+    }
+}
+
 /// The servers an agent with `capabilities` may be sent: stdio always (ACP
 /// requires every agent to take it), HTTP and SSE only when advertised.
 pub fn admissible(
@@ -301,6 +392,68 @@ mod tests {
             assert!(!tools.names(other), "{other}");
         }
         assert!(!AdvertisedTools::none().names("atlas_memory: memory_search"));
+    }
+
+    fn offer(guidance: &str) -> SessionMcpOffer {
+        SessionMcpOffer::new(vec![http("atlas_memory")], |_| {}).guided_by(guidance)
+    }
+
+    /// Each agent is told once, the best way it supports: never both ways, and
+    /// never in a way it did not advertise.
+    #[test]
+    fn guidance_goes_the_way_the_agent_advertises() {
+        let plain = acp::AgentCapabilities::new();
+        let embeds = acp::AgentCapabilities::new()
+            .prompt_capabilities(acp::PromptCapabilities::new().embedded_context(true));
+        let system = embeds.clone().session_capabilities(
+            acp::SessionCapabilities::new()
+                .system_prompt(acp::SessionSystemPromptCapabilities::new()),
+        );
+        let told = |capabilities| {
+            let offer = offer("read memory first");
+            (
+                system_prompt(&offer, capabilities).is_some(),
+                first_message_note(&offer, capabilities).is_some(),
+            )
+        };
+        assert_eq!(told(&system), (true, false));
+        assert_eq!(told(&embeds), (false, true));
+        assert_eq!(told(&plain), (false, false));
+        assert!(system_prompt(&offer(" "), &system).is_none());
+        assert!(first_message_note(&offer(""), &embeds).is_none());
+
+        let sent = serde_json::to_value(system_prompt(&offer("read memory first"), &system));
+        assert_eq!(
+            sent.unwrap(),
+            serde_json::json!({
+                "mode": "append",
+                "content": [{"type": "text", "text": "read memory first"}]
+            })
+        );
+    }
+
+    /// The note never shows as the user's words, whatever an agent makes of it
+    /// when it plays the conversation back.
+    #[test]
+    fn a_replayed_note_is_cut_from_the_users_message() {
+        let embeds = acp::AgentCapabilities::new()
+            .prompt_capabilities(acp::PromptCapabilities::new().embedded_context(true));
+        let note = first_message_note(&offer("read memory first"), &embeds).unwrap();
+        let acp::ContentBlock::Resource(resource) = &note else {
+            panic!("{note:?}")
+        };
+        let acp::EmbeddedResourceResource::TextResourceContents(text) = &resource.resource else {
+            panic!("{note:?}")
+        };
+        let text = text.text.clone();
+        assert_eq!(without_note(note), None);
+        assert_eq!(without_note(text.as_str().into()), None);
+        // As OpenCode 2.6.7 replays it (recorded 2026-12-27).
+        let joined = format!("Fix it.\n[atlas://session/note]\n{text}");
+        assert_eq!(without_note(joined.as_str().into()), Some("Fix it.".into()));
+        for users in ["Fix it.", "what is atlas://session/note?", " spaced \n"] {
+            assert_eq!(without_note(users.into()), Some(users.into()));
+        }
     }
 
     /// Claude Code asked before every Atlas tool call (review of #354): the

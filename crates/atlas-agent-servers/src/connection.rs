@@ -854,6 +854,7 @@ impl AcpConnection {
             SessionDirectories,
             Vec<acp::McpServer>,
             Option<acp::Meta>,
+            Option<acp::SystemPrompt>,
         ) -> BoxFuture<'static, Result<SessionConfigResponse>>,
     ) -> Result<AcpThreadHandle> {
         if let Some(outcome) = self.sessions.pending_join(&session_id) {
@@ -872,6 +873,8 @@ impl AcpConnection {
             &mcp_servers,
             mcp_offer.advertised(),
         ));
+        // Resent on every load and resume: ACP has the agent forget it.
+        let system_prompt = session_mcp::system_prompt(&mcp_offer, &self.agent_capabilities);
         let thread = self.new_thread(session_id.clone(), work_dirs, title);
         // The replay ends once the load has answered AND the frames the agent
         // sent before that answer have been applied: they can still be queued
@@ -895,6 +898,8 @@ impl AcpConnection {
                 modes_from_config: None,
                 config_options: None,
                 host_tools: mcp_offer.advertised().clone(),
+                // Its conversation has begun, note included if it had one.
+                first_note: None,
                 ref_count: 1,
             },
         );
@@ -910,6 +915,7 @@ impl AcpConnection {
             directories,
             mcp_servers,
             meta,
+            system_prompt,
         )
         .await
         {
@@ -1095,6 +1101,17 @@ fn release_in_background(connection: Arc<AcpConnection>, session_id: acp::Sessio
             }
         });
     }
+}
+
+/// Whether the message is a slash command: its first text opens with `/`.
+fn is_slash_command(prompt: &[acp::ContentBlock]) -> bool {
+    prompt
+        .iter()
+        .find_map(|block| match block {
+            acp::ContentBlock::Text(text) => Some(text.text.trim_start().starts_with('/')),
+            _ => None,
+        })
+        .unwrap_or(false)
 }
 
 struct SessionConfigResponse {
@@ -1559,7 +1576,11 @@ impl AgentConnection for AcpConnection {
             let (mcp_offer, mcp_servers) = self.mcp_offer(&directories.cwd, None);
             // Built here: the offer holds a non-`Sync` settle callback, so the
             // request future must not borrow it across the await.
-            let request = directories.into_new_session_request(mcp_servers, mcp_offer.advertised());
+            let request = directories.into_new_session_request(
+                mcp_servers,
+                mcp_offer.advertised(),
+                session_mcp::system_prompt(&mcp_offer, &self.agent_capabilities),
+            );
             // While this is in flight an update for a session nobody knows is
             // parked, not dropped: it may name the session about to be
             // answered with (#12).
@@ -1576,6 +1597,7 @@ impl AgentConnection for AcpConnection {
 
             let session_id = response.session_id.clone();
             let host_tools = mcp_offer.advertised().clone();
+            let first_note = session_mcp::first_message_note(&mcp_offer, &self.agent_capabilities);
             mcp_offer.bind(&session_id);
             let thread = self.new_thread(session_id.clone(), work_dirs, None);
             let (modes, modes_from_config) =
@@ -1589,6 +1611,7 @@ impl AgentConnection for AcpConnection {
                     .config_options
                     .map(|options| ConfigOptions::new(Arc::new(Mutex::new(options)))),
                 host_tools,
+                first_note,
                 ref_count: 1,
             };
 
@@ -1663,11 +1686,12 @@ impl AgentConnection for AcpConnection {
                     work_dirs,
                     title,
                     true,
-                    |conn, id, dirs, mcp_servers, meta| {
+                    |conn, id, dirs, mcp_servers, meta, system_prompt| {
                         async move {
                             let mut request = acp::LoadSessionRequest::new(id, dirs.cwd);
                             request.meta = meta;
                             request.mcp_servers = mcp_servers;
+                            request.system_prompt = system_prompt;
                             if !dirs.additional_directories.is_empty() {
                                 request.additional_directories = dirs.additional_directories;
                             }
@@ -1712,11 +1736,12 @@ impl AgentConnection for AcpConnection {
                     work_dirs,
                     title,
                     false,
-                    |conn, id, dirs, mcp_servers, meta| {
+                    |conn, id, dirs, mcp_servers, meta, system_prompt| {
                         async move {
                             let mut request = acp::ResumeSessionRequest::new(id, dirs.cwd);
                             request.meta = meta;
                             request.mcp_servers = mcp_servers;
+                            request.system_prompt = system_prompt;
                             if !dirs.additional_directories.is_empty() {
                                 request.additional_directories = dirs.additional_directories;
                             }
@@ -1896,7 +1921,7 @@ impl AgentConnection for AcpConnection {
 
     fn prompt(
         &self,
-        params: acp::PromptRequest,
+        mut params: acp::PromptRequest,
     ) -> BoxFuture<'static, Result<acp::PromptResponse>> {
         let conn = self.connection.clone();
         let dispatch_tx = self.dispatch_tx.clone();
@@ -1909,6 +1934,14 @@ impl AgentConnection for AcpConnection {
         let cancel_waiter =
             sessions.with_session(&session_id, |session| session.cancel_signal.waiter());
         let cancel_probe = cancel_waiter.as_ref().map(CancelWaiter::probe);
+        // Added here, on the wire, so the thread, its transcript and what
+        // memory reads from it hold only what the user wrote. A slash command
+        // goes alone: an agent may take anything behind it as its arguments.
+        let note = (!is_slash_command(&params.prompt))
+            .then(|| sessions.with_session(&session_id, |session| session.first_note.take()))
+            .flatten()
+            .flatten();
+        params.prompt.extend(note.clone());
         let cancel_grace = self.deadlines().cancel_grace;
         let mut exited = self.exited.clone();
 
@@ -1988,6 +2021,10 @@ impl AgentConnection for AcpConnection {
                 Ok(response) => return Ok(response),
                 Err(err) => err,
             };
+            // The message did not go through, so the next one is the first.
+            if note.is_some() {
+                sessions.with_session(&session_id, |session| session.first_note = note);
+            }
 
             if err.code == acp::ErrorCode::AuthRequired {
                 return Err(map_acp_error(err));

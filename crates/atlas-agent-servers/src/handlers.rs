@@ -1124,7 +1124,16 @@ mod fs_bound_tests {
 
 // ------------------------------------------------------------- session/update
 
-pub fn handle_session_notification(notification: acp::SessionNotification, ctx: &ClientContext) {
+pub fn handle_session_notification(
+    mut notification: acp::SessionNotification,
+    ctx: &ClientContext,
+) {
+    if let acp::SessionUpdate::UserMessageChunk(chunk) = &mut notification.update {
+        match crate::session_mcp::without_note(chunk.content.clone()) {
+            Some(content) => chunk.content = content,
+            None => return,
+        }
+    }
     let Ok(thread) = ctx.sessions.thread(&notification.session_id) else {
         // A session Atlas does not know yet may be the one a `session/new`
         // in flight is about to answer with: an agent may announce its

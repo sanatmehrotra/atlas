@@ -2200,3 +2200,124 @@ async fn an_env_var_sign_in_and_a_turns_token_counts_are_still_read() {
         (4, 6, Some(20))
     );
 }
+
+/// Offers what [`OffersMemory`] does, with something to say about it.
+struct OffersGuidedMemory;
+
+impl atlas_agent_servers::SessionMcpServers for OffersGuidedMemory {
+    fn offer(
+        &self,
+        request: &atlas_agent_servers::SessionMcpRequest,
+    ) -> atlas_agent_servers::SessionMcpOffer {
+        OffersMemory.offer(request).guided_by("ROUTINE")
+    }
+}
+
+/// Answers every prompt with what each request so far carried: for a session
+/// request its `systemPrompt`, for a prompt its blocks' types. Fails the prompt
+/// that says "fail". `CAPS` is what it advertises.
+const TELLING_AGENT: &str = r#"
+import sys, json
+seen = []
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    method, params = msg.get("method"), msg.get("params", {})
+    answer = {}
+    if method == "initialize":
+        answer = {"protocolVersion": 1, "agentCapabilities": CAPS, "authMethods": [],
+                  "agentInfo": {"name": "fake-agent", "version": "9.9.9"}}
+    elif method in ("session/new", "session/load", "session/resume"):
+        system = params.get("systemPrompt")
+        seen.append(method + "=" + (system["content"][0]["text"] if system else "-"))
+        answer = {"sessionId": "session-1"} if method == "session/new" else {}
+    elif method == "session/prompt":
+        seen.append("+".join(b["type"] for b in params["prompt"]))
+        if params["prompt"][0]["text"] == "fail":
+            send({"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32602, "message": "no"}})
+            continue
+        answer = {"stopReason": "end_turn", "_meta": {"seen": seen}}
+    if "id" in msg:
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": answer})
+"#;
+
+/// Connects to [`TELLING_AGENT`] advertising `caps`, opens a session (`open`:
+/// new, load or resume), sends `prompts`, and returns what the agent saw.
+async fn told(caps: &str, open: &str, prompts: &[&str]) -> Option<Vec<String>> {
+    use atlas_acp_thread::AgentConnection as _;
+
+    let path = python()?;
+    let connection = Arc::new(
+        connect(AgentServerCommand {
+            path,
+            args: vec!["-c".to_string(), TELLING_AGENT.replace("CAPS", caps)],
+            env: Some(HashMap::new()),
+        })
+        .await
+        .expect("handshake failed")
+        .with_session_mcp(Some(Arc::new(OffersGuidedMemory))),
+    );
+    let dirs = vec![std::env::temp_dir()];
+    let id = acp::SessionId::new("session-1");
+    let opening = connection.clone();
+    let _thread = match open {
+        "new" => opening.new_session(dirs).await,
+        "load" => opening.load_session(id.clone(), dirs, None).await,
+        _ => opening.resume_session(id.clone(), dirs, None).await,
+    }
+    .expect("the session did not open");
+    let mut seen = Vec::new();
+    for prompt in prompts {
+        let request = acp::PromptRequest::new(id.clone(), vec![acp::ContentBlock::from(*prompt)]);
+        if let Ok(response) = connection.prompt(request).await {
+            seen = serde_json::from_value(response.meta.expect("meta")["seen"].clone()).unwrap();
+        }
+    }
+    Some(seen)
+}
+
+/// An agent that takes a system prompt gets the guidance there, again on every
+/// load and resume (ACP has it forget otherwise), and nothing in its messages.
+#[tokio::test]
+async fn an_agent_with_a_system_prompt_is_told_there() {
+    let caps = r#"{"loadSession": True, "promptCapabilities": {"embeddedContext": True},
+                   "sessionCapabilities": {"systemPrompt": {}, "resume": {}}}"#;
+    for open in ["new", "load", "resume"] {
+        let Some(seen) = told(caps, open, &["one", "two"]).await else {
+            eprintln!("skipping: no python3 on this machine");
+            return;
+        };
+        assert_eq!(seen, [&format!("session/{open}=ROUTINE"), "text", "text"]);
+    }
+}
+
+/// An agent without one gets a note behind the first message that goes
+/// through: not behind a slash command, not twice, and not in a conversation
+/// that has already begun.
+#[tokio::test]
+async fn an_agent_without_a_system_prompt_gets_one_note() {
+    let caps = r#"{"loadSession": True, "promptCapabilities": {"embeddedContext": True}}"#;
+    let Some(seen) = told(caps, "new", &["/init", "fail", "one", "two"]).await else {
+        eprintln!("skipping: no python3 on this machine");
+        return;
+    };
+    assert_eq!(
+        seen,
+        [
+            "session/new=-",
+            "text",
+            "text+resource",
+            "text+resource",
+            "text"
+        ]
+    );
+    let seen = told(caps, "load", &["one"]).await.unwrap();
+    assert_eq!(seen, ["session/load=-", "text"]);
+    // One that takes no embedded context is sent nothing it did not ask for.
+    let seen = told("{}", "new", &["one"]).await.unwrap();
+    assert_eq!(seen, ["session/new=-", "text"]);
+}
