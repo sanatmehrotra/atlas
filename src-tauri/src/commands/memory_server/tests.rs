@@ -1074,6 +1074,17 @@ fn the_instructions_tell_the_agent_to_pull_memory_first_and_when_to_write() {
         );
     }
     assert!(INSTRUCTIONS.contains("Nothing from it is pushed"));
+    // An agent may weigh only the opening (Codex: 512 characters), so both
+    // halves of the routine are complete inside it.
+    let opening: String = INSTRUCTIONS.chars().take(512).collect();
+    for must in [
+        "small ones included",
+        "call memory_briefing before your first edit or answer",
+        "call memory_remember as soon as the user corrects you",
+        "hit a dead end.",
+    ] {
+        assert!(opening.contains(must), "not in the opening: {must:?}");
+    }
     assert!(INSTRUCTIONS.contains("do not copy it into your own memory files"));
 }
 
