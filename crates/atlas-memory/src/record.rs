@@ -515,6 +515,12 @@ pub trait Embedder: Send + Sync {
     /// (no model downloaded, a failed forward pass). Never an error.
     fn embed(&self, text: &str) -> Option<Embedding>;
 
+    /// A search query's embedding. Some models are trained with an
+    /// instruction on the query side only.
+    fn embed_query(&self, text: &str) -> Option<Embedding> {
+        self.embed(text)
+    }
+
     /// The model this embedder runs, when known without embedding anything:
     /// what the cache is keyed by for a backfill or a lookup.
     fn model_id(&self) -> Option<String> {
@@ -1951,7 +1957,10 @@ impl RecordStore {
                 })
                 .collect());
         }
-        let qvec = self.embed(query.trim());
+        let qvec = self.embedder().and_then(|e| {
+            let Embedding { model, vector } = e.embed_query(query.trim())?;
+            Some((model, unit(vector)?))
+        });
         let bm25: Vec<i64> = match fts_query(query) {
             Some(m) => {
                 let conn = self.conn();

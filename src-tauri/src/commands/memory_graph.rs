@@ -375,7 +375,7 @@ pub async fn memory_index_query(
         .await
         .ok_or("model-not-downloaded")?;
     let embedder = provider.embedder();
-    let qv = tokio::task::spawn_blocking(move || embedder.embed_one(&q))
+    let qv = tokio::task::spawn_blocking(move || embedder.embed_query(&q))
         .await
         .map_err(|e| format!("query task: {e}"))?
         .map_err(|e| format!("embed query: {e}"))?;

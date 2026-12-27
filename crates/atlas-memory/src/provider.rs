@@ -28,8 +28,9 @@ pub const DIM: usize = 384;
 /// index can detect a model switch and rebuild.
 pub struct MiniLmProvider {
     embedder: Arc<Embedder>,
-    /// Stable manifest tag: `<model_id>-<dim>`. Switching models (or a dim change)
-    /// changes this, which triggers a full re-embed of the project index.
+    /// Stable tag: `<model_id>-<dim>`, and for a model with a spec of its own
+    /// that spec's fingerprint: vectors pooled or prefixed another way are
+    /// another space. A change re-embeds the project index.
     name: String,
     /// The loaded model's output dimensionality (read from the embedder).
     dim: usize,
@@ -42,7 +43,13 @@ impl MiniLmProvider {
     /// disk is the caller's responsibility ([`Embedder::load`]).
     pub fn new(embedder: Arc<Embedder>, model_id: impl Into<String>) -> Self {
         let dim = embedder.dim();
-        let name = format!("{}-{dim}", model_id.into());
+        let mut name = format!("{}-{dim}", model_id.into());
+        if embedder.spec() != &atlas_embed::ModelSpec::default() {
+            let spec = serde_json::to_vec(embedder.spec()).unwrap_or_default();
+            let mark = blake3::hash(&spec).to_hex();
+            name.push('-');
+            name.push_str(&mark[..8]);
+        }
         Self {
             embedder,
             name,
@@ -63,6 +70,16 @@ impl MiniLmProvider {
     /// so callers don't need the `EmbeddingProvider` trait in scope.
     pub fn provider_name(&self) -> &str {
         &self.name
+    }
+
+    /// One search query's vector (the model's query prompt applied), off the
+    /// async runtime.
+    pub async fn embed_query(&self, text: &str) -> Result<Vec<f32>, EmbeddingError> {
+        let (embedder, text) = (self.embedder.clone(), text.to_string());
+        tokio::task::spawn_blocking(move || embedder.embed_query(&text))
+            .await
+            .map_err(|e| EmbeddingError::Api(format!("embed join error: {e}")))?
+            .map_err(|e| EmbeddingError::Api(format!("on-device embed failed: {e}")))
     }
 
     /// The loaded model's output dimensionality (inherent accessor).

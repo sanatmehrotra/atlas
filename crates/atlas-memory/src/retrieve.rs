@@ -125,10 +125,13 @@ impl MemoryEngine {
         }
 
         let qvec = match provider.filter(|p| self.index_params_match(p)) {
-            Some(provider) => embed_query(query, provider).await.unwrap_or_else(|e| {
-                tracing::debug!(target: "atlas_memory::retrieve", "embedding recall failed: {e}");
-                None
-            }),
+            Some(provider) => provider
+                .embed_query(query)
+                .await
+                .map_err(|e| {
+                    tracing::debug!(target: "atlas_memory::retrieve", "embedding recall failed: {e}");
+                })
+                .ok(),
             None => None,
         };
         // Ranking reads thousands of vectors and rows: off the async runtime.
@@ -249,11 +252,7 @@ impl MemoryEngine {
     /// The query's terms, weighted by their rarity in the corpus.
     fn query_terms(&self, query: &str) -> QueryTerms {
         let docs = self.corpus().len();
-        QueryTerms::new(query).weighted(docs, |word| {
-            self.corpus()
-                .search_bm25(word, docs)
-                .map_or(0, |ids| ids.len())
-        })
+        QueryTerms::new(query).weighted(docs, |word| self.corpus().count_bm25(word).unwrap_or(0))
     }
 
     /// Docs whose words match the query (BM25), best first.
@@ -281,17 +280,6 @@ impl MemoryEngine {
             id,
         })
     }
-}
-
-/// The query's embedding, or `None` when the model returned none.
-async fn embed_query(query: &str, provider: &MiniLmProvider) -> anyhow::Result<Option<Vec<f32>>> {
-    use crate::embedding::EmbeddingProvider;
-
-    let vecs = provider
-        .embed_batch(std::slice::from_ref(&query.to_string()))
-        .await
-        .map_err(|e| anyhow::anyhow!("embed query: {e}"))?;
-    Ok(vecs.into_iter().next())
 }
 
 /// Keep only hits whose raw cosine similarity is at/above `floor`. usearch already

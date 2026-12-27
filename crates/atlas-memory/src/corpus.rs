@@ -529,21 +529,32 @@ impl CorpusIndex {
         })
     }
 
-    fn id_of(&self, key: i64) -> Option<String> {
-        self.conn()
-            .query_row("SELECT id FROM docs WHERE vkey = ?1", [key], |r| r.get(0))
-            .optional()
-            .ok()
-            .flatten()
-    }
-
     /// `(doc id, cosine)` nearest `q`, best first.
     pub fn search_dense(&self, q: &[f32], k: usize) -> Vec<(String, f32)> {
-        self.vectors
-            .search(q, k)
-            .into_iter()
-            .filter_map(|(key, sim)| self.id_of(key).map(|id| (id, sim)))
+        let hits = self.vectors.search(q, k);
+        let conn = self.conn();
+        // One statement for all of them: a query ranks the whole corpus.
+        let Ok(mut id_of) = conn.prepare_cached("SELECT id FROM docs WHERE vkey = ?1") else {
+            return Vec::new();
+        };
+        hits.into_iter()
+            .filter_map(|(key, sim)| {
+                let id = id_of.query_row([key], |r| r.get(0)).optional().ok()??;
+                Some((id, sim))
+            })
             .collect()
+    }
+
+    /// How many docs contain a word of `q`.
+    pub fn count_bm25(&self, q: &str) -> Result<usize> {
+        let Some(m) = crate::record::fts_query(q) else {
+            return Ok(0);
+        };
+        let n: i64 = self
+            .conn()
+            .prepare_cached("SELECT COUNT(*) FROM docs_fts WHERE docs_fts MATCH ?1")?
+            .query_row([m], |r| r.get(0))?;
+        Ok(usize::try_from(n).unwrap_or(0))
     }
 
     /// Doc ids whose words match `q` (BM25), best first.

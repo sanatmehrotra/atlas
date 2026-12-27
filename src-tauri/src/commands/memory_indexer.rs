@@ -1177,6 +1177,28 @@ impl ModelEmbedder {
 
 impl atlas_memory::record::Embedder for ModelEmbedder {
     fn embed(&self, text: &str) -> Option<atlas_memory::record::Embedding> {
+        self.embed_with(|e| e.embed_one(text))
+    }
+
+    fn embed_query(&self, text: &str) -> Option<atlas_memory::record::Embedding> {
+        self.embed_with(|e| e.embed_query(text))
+    }
+
+    /// The loaded model's id: what the record's vector cache is keyed by.
+    /// `None` until the model is loaded, so a backfill waits for it.
+    fn model_id(&self) -> Option<String> {
+        let registry = self.app.try_state::<Arc<MemoryRegistry>>()?;
+        registry
+            .loaded_provider()
+            .map(|p| p.provider_name().to_string())
+    }
+}
+
+impl ModelEmbedder {
+    fn embed_with(
+        &self,
+        embed: impl FnOnce(&atlas_embed::Embedder) -> anyhow::Result<Vec<f32>>,
+    ) -> Option<atlas_memory::record::Embedding> {
         use std::sync::atomic::Ordering;
         let registry = self.app.try_state::<Arc<MemoryRegistry>>()?;
         let Some(provider) = registry.loaded_provider() else {
@@ -1191,20 +1213,11 @@ impl atlas_memory::record::Embedder for ModelEmbedder {
             }
             return None;
         };
-        let vector = provider.embedder().embed_one(text).ok()?;
+        let vector = embed(&provider.embedder()).ok()?;
         Some(atlas_memory::record::Embedding {
             model: provider.provider_name().to_string(),
             vector,
         })
-    }
-
-    /// The loaded model's id: what the record's vector cache is keyed by.
-    /// `None` until the model is loaded, so a backfill waits for it.
-    fn model_id(&self) -> Option<String> {
-        let registry = self.app.try_state::<Arc<MemoryRegistry>>()?;
-        registry
-            .loaded_provider()
-            .map(|p| p.provider_name().to_string())
     }
 }
 
@@ -1226,11 +1239,15 @@ async fn load_provider(app: &AppHandle) -> Option<Arc<MiniLmProvider>> {
     // model switch (and rebuild the index).
     let model_id = super::models::selected_embedding_id(app);
     // Embedder::load is blocking candle work — keep it off the async runtime.
-    let embedder = tokio::task::spawn_blocking(move || atlas_embed::Embedder::load(&dir))
-        .await
-        .ok()?
-        .map_err(|e| tracing::warn!(target: "atlas::memory_indexer", "embedder load failed: {e}"))
-        .ok()?;
+    let id = model_id.clone();
+    let embedder = tokio::task::spawn_blocking(move || {
+        super::models::ensure_spec(&dir, &id);
+        atlas_embed::Embedder::load(&dir)
+    })
+    .await
+    .ok()?
+    .map_err(|e| tracing::warn!(target: "atlas::memory_indexer", "embedder load failed: {e}"))
+    .ok()?;
     Some(Arc::new(MiniLmProvider::new(Arc::new(embedder), model_id)))
 }
 
