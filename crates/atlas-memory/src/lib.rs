@@ -91,6 +91,9 @@ mod parity_bench;
 
 use embedding::EmbeddingProvider;
 
+/// How many passages one step of an index pass embeds before keeping them.
+const EMBED_BATCH: usize = 64;
+
 /// One corpus document handed to [`MemoryEngine::index_corpus`]. The Tauri layer
 /// builds these by flattening `agent_memory::collect_corpus` (Claude/Codex/native
 /// memory + codebase index + shared memory) into this neutral shape.
@@ -267,18 +270,9 @@ impl MemoryEngine {
                 .plan(&planning_docs)
         })
         .await??;
-        let by_id: HashMap<&str, &CorpusDoc> = docs.iter().map(|d| (d.id.as_str(), d)).collect();
-        let ids: Vec<&String> = plan
-            .need_embed
-            .iter()
-            .filter(|id| by_id.contains_key(id.as_str()))
-            .collect();
-        let texts: Vec<String> = ids
-            .iter()
-            .filter_map(|id| by_id.get(id.as_str()).map(|d| d.text.clone()))
-            .collect();
         let mut fresh = HashMap::new();
-        if !texts.is_empty() {
+        for batch in plan.need_embed.chunks(EMBED_BATCH) {
+            let texts: Vec<String> = batch.iter().map(|(_, text)| text.clone()).collect();
             let vecs = provider
                 .embed_batch(&texts)
                 .await
@@ -290,7 +284,13 @@ impl MemoryEngine {
                     texts.len()
                 );
             }
-            fresh = ids.into_iter().cloned().zip(vecs).collect();
+            let done: Vec<(String, Vec<f32>)> = batch
+                .iter()
+                .map(|(hash, _)| hash.clone())
+                .zip(vecs)
+                .collect();
+            self.corpus().cache_vectors(&done, &plan.model)?;
+            fresh.extend(done);
         }
         if plan.upsert.is_empty() && plan.delete.is_empty() {
             return Ok(IndexStats {
@@ -330,17 +330,16 @@ impl MemoryEngine {
         .await?
     }
 
-    /// The cached vector for `id` while its indexed content still hashes to
-    /// `content_hash`; `None` when the doc is unindexed or its content changed.
+    /// One vector for the whole of doc `id` while its indexed content still
+    /// hashes to `content_hash`; `None` when the doc is unindexed or its content changed.
     /// Lets Memory ▸ Graph and the Policy view reuse the index instead of
     /// re-embedding.
     pub fn cached_vector(&self, id: &str, content_hash: &str) -> Option<Vec<f32>> {
         self.corpus().vector(id, content_hash)
     }
 
-    /// Add docs the caller has already embedded (Memory ▸ Graph embeds what the
-    /// indexer has not reached yet), replacing any prior vector for the same
-    /// id. Unlike [`index_corpus`](Self::index_corpus) this never deletes docs
+    /// Add docs the caller has already embedded, one vector each, replacing
+    /// any prior one for the same id. For tests: the app indexes passages. Unlike [`index_corpus`](Self::index_corpus) this never deletes docs
     /// missing from `docs`.
     pub fn add_embedded(&self, docs: &[(CorpusDoc, Vec<f32>)]) -> anyhow::Result<()> {
         let mut fresh = std::collections::HashMap::new();
@@ -354,7 +353,9 @@ impl MemoryEngine {
                 );
             }
             upsert.push(doc.id.clone());
-            fresh.insert(doc.id.clone(), vector.clone());
+            for passage in corpus::passages(&doc.text) {
+                fresh.insert(corpus::passage_hash(&passage), vector.clone());
+            }
         }
         let plan = corpus::Plan {
             model: self.corpus().model().to_string(),
@@ -378,7 +379,7 @@ impl MemoryEngine {
         exclude_corpora: &[&str],
     ) -> anyhow::Result<Vec<(String, f32)>> {
         let corpus = self.corpus();
-        let total = corpus.len();
+        let total = corpus.passages_len();
         // Excluded corpora can dominate the index, so widen the search until
         // `k` eligible hits survive the filter or the whole index has been
         // ranked — rather than always scanning everything.
