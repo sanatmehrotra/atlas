@@ -280,7 +280,8 @@ pub struct Entry {
     /// The revision this row currently is (v5).
     pub rev: i64,
     pub state: State,
-    /// `repo` (shared by the repository's agents) or `user` (this user, every repo).
+    /// Always `repo`: shared by the repository's agents. Kept because every
+    /// revision's hash covers it.
     pub scope: String,
     /// JSON array of citations; `[]` when the memory cites nothing.
     pub evidence: String,

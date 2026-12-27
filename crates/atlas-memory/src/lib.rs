@@ -1,31 +1,23 @@
 //! atlas-memory — Atlas's on-device RAG/memory engine.
 //!
-//! Per-project engine that owns a persistent **usearch HNSW** index fed by an
-//! on-device MiniLM [`provider::MiniLmProvider`] (the old SDK's `EmbeddingProvider`
-//! trait). Retrieval returns [`RetrievedDoc`]s, blending in promoted global
-//! memory when local memory is sparse; the Tauri layer maps those onto
-//! the old wrapper's `MemDoc` so the frozen `MemorySearchFn` seam — and all three
-//! agents — are unchanged. The shared-memory record store (`record`) and the
-//! global promotion over it (`global`) live here too.
+//! Two stores and what works over them. [`record`] is the shared memory every
+//! agent reads and writes: one SQLite database per repository. [`MemoryEngine`]
+//! is a search index over the project's *documents* (other tools' memory files,
+//! instructions, notes, recorded sessions): BM25 plus on-device embeddings,
+//! with globally promoted facts ([`global`]) joining when a project has little.
 //!
 //! This is a LOW crate: it has **no Tauri dependency** and never depends on
 //! the agent seam (the dependency only ever points the other way, app-side).
-//!
-//! Build order (see `plans/atlas-atlas-agent-rag-replan.md`): the modules below are
-//! stubs filled in step by step.
 
 use std::path::PathBuf;
 
 // ─── Modules ─────────────────────────────────────────────────────────────────
-// Step 2 (implemented): provider (MiniLmProvider), store (usearch HNSW), manifest.
-pub mod manifest;
+// The on-device embedding model, and the vector index the record keeps in RAM.
 pub mod provider;
 pub mod store;
 
-// Step 6 (implemented): docstore (id→display-text side-map) + retrieve (HNSW,
-// with the global blend). `retrieve` adds an `impl MemoryEngine` — a child
-// module, so it reaches the engine's private fields as a descendant — and the
-// query-term relevance floor and excerpt window `memory_search` shares.
+// Retrieval over the document index (an `impl MemoryEngine`), with the
+// relevance floor and excerpt window `memory_search` shares.
 pub mod docstore;
 pub mod retrieve;
 
@@ -66,28 +58,16 @@ pub mod dream;
 // The Agent Memory Repo line format, for the mirror and its import (M4).
 pub mod amr;
 
-// ─── Ported-from-the-old-SDK modules ───────────────────────────────────────────────
-//
-// These were the old SDK's embeddings and memory crates until 2026-08-22; they are
-// now Atlas's own. `tests/behaviour.rs` pins their observable behaviour (it
-// was written against the SDK versions and passed unchanged after the port).
+// The seam an embedding model is called through.
 pub mod embedding;
-pub mod session;
 
-pub use docstore::{DocStore, DocText};
+pub use docstore::DocText;
 pub use extract::{
     extract, parse_extracted, should_extract, ExtractState, Extracted, TranscriptTurn, Trigger,
 };
 pub use global::{global_recall, promote_facts, CandidateEntry};
-pub use manifest::{Diff, Entry, Manifest};
 pub use provider::{MiniLmProvider, DIM, PROVIDER_NAME};
 pub use store::HnswStore;
-
-// Step 10: offline 3-agent retrieval-parity tests + an HNSW-vs-brute-force
-// micro-benchmark (no live app). The LIVE 3-agent verification is a MANUAL
-// runtime step documented in `MIGRATION.md`.
-#[cfg(test)]
-mod parity_bench;
 
 use embedding::EmbeddingProvider;
 
@@ -95,13 +75,12 @@ use embedding::EmbeddingProvider;
 const EMBED_BATCH: usize = 64;
 
 /// One corpus document handed to [`MemoryEngine::index_corpus`]. The Tauri layer
-/// builds these by flattening `agent_memory::collect_corpus` (Claude/Codex/native
-/// memory + codebase index + shared memory) into this neutral shape.
+/// builds these by flattening `agent_memory::collect_corpus` (Claude's and
+/// Codex's files, notes, recorded sessions, shared memory) into this shape.
 ///
-/// `content_hash` is the caller's stable hash of the embeddable `text` — the
-/// manifest diffs on it, so an unchanged doc is never re-embedded. `corpus` is a
-/// free-form origin tag (`"claude"`, `"codebase"`, `"note"`, …) recorded on the
-/// manifest entry.
+/// `content_hash` is the caller's stable hash of `text`: a pass diffs on it, so
+/// an unchanged doc is never re-embedded. `corpus` is a free-form origin tag
+/// (`"claude"`, `"note"`, …).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CorpusDoc {
     pub id: String,
@@ -113,24 +92,20 @@ pub struct CorpusDoc {
 /// What one [`MemoryEngine::index_corpus`] pass did, for logging / tests.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct IndexStats {
-    /// Docs new to the manifest (embedded + added to HNSW).
+    /// Docs new to the index.
     pub added: usize,
     /// Docs whose `content_hash` changed (re-embedded; old vector replaced).
     pub updated: usize,
-    /// Docs gone from the corpus (removed from HNSW + manifest).
+    /// Docs gone from the corpus (removed).
     pub deleted: usize,
-    /// Docs whose hash matched the manifest — skipped, no embedding.
+    /// Docs whose hash matched — skipped, no embedding.
     pub unchanged: usize,
 }
 
-/// One retrieved memory snippet. Neutral shape (NOT the old wrapper's `MemDoc` —
-/// this crate must not depend on the agent seam); the Tauri layer maps it onto
-/// `MemDoc` at the `MemorySearchFn` boundary.
+/// One retrieved document.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct RetrievedDoc {
-    /// Stable doc id (the corpus id for embedding hits, a synthetic `global::…`
-    /// hash for global hits). Carried so the Tauri layer can dedup site-C
-    /// pushes per session; the `MemDoc` seam drops it.
+    /// The corpus id, or a synthetic `global::…` hash for a global hit.
     pub id: String,
     pub title: String,
     pub source: String,
@@ -230,12 +205,6 @@ impl MemoryEngine {
     /// Returns how many there were.
     pub fn evict_prefix(&self, prefix: &str) -> anyhow::Result<usize> {
         self.corpus().evict_prefix(prefix)
-    }
-
-    /// Kept for callers of the file-based index: every write is transactional
-    /// now, so there is nothing left to flush.
-    pub fn persist(&self) -> anyhow::Result<()> {
-        Ok(())
     }
 
     /// Incrementally index `docs` (the whole corpus), embedding only texts
@@ -414,11 +383,11 @@ impl MemoryEngine {
         })
     }
 
-    // `retrieve` (Step 6) is implemented in `retrieve.rs` as an `impl MemoryEngine`.
+    // `retrieve` is an `impl MemoryEngine` in `retrieve.rs`.
 }
 
 // Compile-time guarantee the engine can sit behind an `Arc` shared
-// across the retrieve callback and the indexer task (Step 4).
+// across retrieval and the indexer task.
 const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<MemoryEngine>();

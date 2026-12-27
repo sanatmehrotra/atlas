@@ -1,4 +1,4 @@
-//! Fused retrieval (Step 6) — the single recall path over the project's memory
+//! Fused retrieval — the single recall path over the project's memory
 //! index. Every agent reaches it the same way: the `memory_search` tool on the
 //! memory tool server, whose `IndexSearch` closure (`src-tauri` `agents.rs`)
 //! calls `memory_retrieve::retrieve`. Nothing is pushed into prompts (ADR-0010).
@@ -29,9 +29,6 @@
 //!    is known to give a real answer ([`relevant_cosine`]). The z-score, not a raw cosine, because a raw
 //!    cosine is model-specific (bge puts unrelated text at 0.5–0.7, MiniLM at
 //!    0.1–0.3). A query with no evidence anywhere returns nothing.
-//!
-//! HyDE / lexical query expansion (the expensive full-Hybrid path) is left behind
-//! the off-by-default [`ENABLE_HYDE_EXPANSION`] flag — not implemented here.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
@@ -107,12 +104,6 @@ const MIN_BACKGROUND_DOCS: usize = 30;
 /// The most passage vectors read to estimate the background. A larger corpus
 /// samples its best-scoring part, which raises the mean: stricter, never laxer.
 const BACKGROUND_SAMPLE_MAX: usize = 20_000;
-
-/// Off-by-default flag for HyDE / lexical query expansion (the full 183s/Q Hybrid
-/// path). Intentionally unimplemented in Step 6 — wired in a later step. Marked
-/// `allow(dead_code)` so the seam is visible without tripping the linter.
-#[allow(dead_code)]
-pub(crate) const ENABLE_HYDE_EXPANSION: bool = false;
 
 /// One ranked candidate (its in-list position is its rank).
 #[derive(Debug, Clone)]
