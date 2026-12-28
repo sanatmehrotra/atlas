@@ -150,7 +150,7 @@ function PermissionOption({
       onClick={onSelect}
       // A row, not a chip: full width, left-aligned, and a label that wraps
       // rather than running off the card.
-      className="h-auto min-h-9 w-full justify-start whitespace-normal text-left"
+      className="h-auto! min-h-9 w-full justify-start whitespace-normal text-left"
     >
       <Kbd variant={isPrimary ? "inverse" : "default"}>{index}</Kbd>
       <Icon icon={TONE_GLYPH[option.tone]} size="md" />
