@@ -125,6 +125,8 @@ pub struct Tenant {
     admit: Admit,
     /// The tools its server advertises ([`advertising`](Self::advertising)).
     tools: Vec<String>,
+    /// What an agent is told about using it ([`guiding`](Self::guiding)).
+    guidance: Option<&'static str>,
     mount: Mount,
 }
 
@@ -143,6 +145,7 @@ impl Tenant {
             audience: Audience::Everyone,
             admit: Arc::new(|_, _| Ok(())),
             tools: Vec::new(),
+            guidance: None,
             mount: Arc::new(move |sessions| {
                 let handler = handler.clone();
                 let service = StreamableHttpService::new(
@@ -192,6 +195,21 @@ impl Tenant {
     pub fn advertising(mut self, tools: Vec<String>) -> Self {
         self.tools = tools;
         self
+    }
+
+    /// A session offered it is told `text` as well, outside the server's own
+    /// MCP instructions
+    /// (`atlas_agent_servers::session_mcp::SessionMcpOffer::guided_by`).
+    /// Short: it is in the agent's context for the whole session.
+    #[must_use]
+    pub fn guiding(mut self, text: &'static str) -> Self {
+        self.guidance = Some(text);
+        self
+    }
+
+    /// What an agent is told about using it.
+    pub(super) fn guidance(&self) -> Option<&'static str> {
+        self.guidance
     }
 
     /// The name the server goes by in an agent's MCP configuration.

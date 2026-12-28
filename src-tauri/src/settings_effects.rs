@@ -165,9 +165,7 @@ pub fn apply<R: Runtime>(app: &AppHandle<R>, settings: &AppSettings, when: When)
 }
 
 fn perform<R: Runtime>(app: &AppHandle<R>, effect: Effect, when: When) {
-    if effect.apply_process_wide() {
-        return;
-    }
+    let process_wide = effect.apply_process_wide();
     match effect {
         // `TelemetryClient::enabled` is a cached flag, not read fresh from
         // settings per event; without this, a `shareTelemetry` change that
@@ -225,8 +223,14 @@ fn perform<R: Runtime>(app: &AppHandle<R>, effect: Effect, when: When) {
                 keep_awake.set_enabled(on);
             }
         }
-        // Process-wide: applied above.
-        Effect::AtlasOnlyMemory(_) => {}
+        // Process-wide: applied above. The installed agents' variables carry
+        // it too; at boot they are written when the installed map loads.
+        Effect::AtlasOnlyMemory(_) => {
+            debug_assert!(process_wide);
+            if matches!(when, When::Changed { .. }) {
+                crate::commands::registry::reseed_launch_defaults(app);
+            }
+        }
     }
 }
 

@@ -35,7 +35,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_client_protocol::schema::v1 as acp;
+use agent_client_protocol::v1::schema as acp;
 use atlas_acp_thread::prompt::{ImageAttachment, PastedText, ResourceLinkSpec};
 use atlas_agent_store::{
     AgentRegistryStore, AgentServerStore, InheritedProjectEnvironment, NodeRuntime, ReqwestClient,
@@ -696,8 +696,7 @@ impl OutboundMiddleware<SessionDeltaEnvelope> for MemoryIngestMiddleware {
             // emit thread — by the time the queue reaches the job the session
             // may be gone, and its end pass needs these turns — then queued:
             // the extractor applies the gates (about twenty turns and three
-            // tool calls since the last pass) and asks the gateway or the
-            // user's BYOK provider.
+            // tool calls since the last pass) and asks the user's provider.
             if let Some(meta) = meta {
                 let app = self.app.clone();
                 tauri::async_runtime::spawn_blocking(move || {
@@ -971,6 +970,9 @@ impl SharingGatedLifecycle {
                         LifecycleWrite::Started { session_id, agent, cwd } => {
                             if app.state::<MemorySharingState>().is_enabled(&cwd) {
                                 memory.session_started(&session_id, &agent, &cwd);
+                                if let Some(registry) = app.try_state::<Arc<MemoryRegistry>>() {
+                                    registry.open_in_background(&cwd);
+                                }
                             }
                         }
                         LifecycleWrite::Ended { session_id, agent } => {
@@ -1051,7 +1053,7 @@ impl super::agent_host::SessionLifecycle for SharingGatedLifecycle {
         if let Some(sleep_watch) = &self.sleep_watch {
             sleep_watch.session_ended(session_id);
         }
-        self.clocks.forget(session_id);
+        self.clocks.forget(agent, session_id);
         self.queue(LifecycleWrite::Ended {
             session_id: session_id.to_string(),
             agent: agent.to_string(),
@@ -1352,21 +1354,13 @@ pub fn install_manager(app: &AppHandle) {
             let app = bootstrap_app.clone();
             Box::pin(async move { build_bootstrap(&app, &cwd, &session_id).await })
         });
-        // Cited code is checked against the file on disk.
-        let check: super::memory_server::CitationCheck = Arc::new(
-            move |root: &std::path::Path, cites: &[atlas_memory::citation::Citation]| {
-                static CACHE: std::sync::OnceLock<atlas_memory::citation::ValidationCache> =
-                    std::sync::OnceLock::new();
-                let cache = CACHE.get_or_init(Default::default);
-                let resolver = atlas_memory::citation::FileResolver::new(root);
-                cites.iter().map(|c| cache.check(c, &resolver)).collect()
-            },
-        );
         let memory_tools = super::memory_server::MemoryTools::new(
             memory.inner().clone(),
             gate,
             memory_clocks,
-            Arc::new(super::memory_server::SessionReads::default()),
+            app.state::<Arc<super::memory_server::MemoryUse>>()
+                .inner()
+                .clone(),
             super::memory_server::Sources {
                 index: Some(index),
                 bootstrap: Some(bootstrap),
@@ -1377,7 +1371,6 @@ pub fn install_manager(app: &AppHandle) {
                         .try_state::<Arc<super::agent_transcript::TranscriptState>>()
                         .map(|t| t.config_dir().to_path_buf()),
                 },
-                check: Some(check),
             },
         );
         // In the order a session's entries are offered.
@@ -2561,6 +2554,9 @@ impl PromptBooks for AppBooks<'_> {
         self.app
             .state::<SharedMemoryStore>()
             .register_session(session_id, cwd, plugin_id);
+        self.app
+            .state::<Arc<super::memory_server::MemoryUse>>()
+            .worked(plugin_id, session_id, cwd);
     }
 }
 
@@ -2633,15 +2629,15 @@ impl PromptHooks for AppPromptHooks {
     }
 }
 
-/// Hard cap on building the briefing's first-look extras (pack + handoff +
-/// summarise) so a slow disk or provider can never stall an agent's briefing.
+/// Hard cap on gathering the briefing's first-look extras (pack + handoff) so
+/// a slow disk can never stall an agent's briefing. Summarising the handoff has
+/// a cap of its own (`memory_summarize`).
 const BOOTSTRAP_BUDGET_SECS: u64 = 8;
 
 /// The first-look extras `memory_briefing` serves beyond the record: the
 /// curated pack from the project's foreign memory files, then the
-/// recent-session handoff. Everything runs inside a single
-/// [`BOOTSTRAP_BUDGET_SECS`] timeout; on elapse the briefing goes out without
-/// them rather than late.
+/// recent-session handoff. Reading them is capped at [`BOOTSTRAP_BUDGET_SECS`];
+/// on elapse the briefing goes out without them rather than late.
 async fn build_bootstrap(
     app: &AppHandle,
     cwd: &str,
@@ -2651,7 +2647,7 @@ async fn build_bootstrap(
     let cwd = cwd.to_string();
     let session_id = session_id.to_string();
 
-    let built = tokio::time::timeout(Duration::from_secs(BOOTSTRAP_BUDGET_SECS), async {
+    let gathered = tokio::time::timeout(Duration::from_secs(BOOTSTRAP_BUDGET_SECS), async {
         // Curated pack (collect_corpus is async + does its own spawn_blocking).
         let project_memory =
             memory_pack::build_memory_pack(&cwd, memory_pack::PACK_MAX_CHARS).await;
@@ -2673,28 +2669,27 @@ async fn build_bootstrap(
             .flatten()
         };
 
-        let recent_session =
-            memory_pack::handoff_block(handoff_raw, &pref, |raw, provider, model| async move {
-                memory_summarize::summarize(app, &raw, &provider, &model).await
-            })
-            .await;
-
-        super::memory_server::Bootstrap {
-            project_memory,
-            recent_session,
-        }
+        (project_memory, handoff_raw)
     })
     .await;
 
-    match built {
-        Ok(bootstrap) => bootstrap,
-        Err(_) => {
-            tracing::warn!(
-                target: "atlas::memory_sharing",
-                "briefing extras exceeded {BOOTSTRAP_BUDGET_SECS}s budget; serving the briefing without the pack and handoff"
-            );
-            super::memory_server::Bootstrap::default()
-        }
+    let Ok((project_memory, handoff_raw)) = gathered else {
+        tracing::warn!(
+            target: "atlas::memory_sharing",
+            "briefing extras exceeded {BOOTSTRAP_BUDGET_SECS}s budget; serving the briefing without the pack and handoff"
+        );
+        return super::memory_server::Bootstrap::default();
+    };
+    // Outside that budget, on its own (`memory_summarize`): a provider that
+    // does not answer costs the summary, and the handoff goes out as written.
+    let recent_session =
+        memory_pack::handoff_block(handoff_raw, &pref, |raw, provider, model| async move {
+            memory_summarize::summarize(app, &raw, &provider, &model).await
+        })
+        .await;
+    super::memory_server::Bootstrap {
+        project_memory,
+        recent_session,
     }
 }
 
@@ -3470,7 +3465,7 @@ mod snooze_waker_tests {
     use std::path::PathBuf;
     use std::time::Duration as StdDuration;
 
-    use agent_client_protocol::schema::v1 as acp;
+    use agent_client_protocol::v1::schema as acp;
     use atlas_thread_metadata::{PathList, ThreadId, ThreadMetadata, ThreadMetadataStore};
     use chrono::{Duration, Utc};
 

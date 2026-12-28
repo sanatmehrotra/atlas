@@ -11,7 +11,7 @@ mod support;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_client_protocol::schema::v1 as acp;
+use agent_client_protocol::v1::schema as acp;
 use atlas_acp_thread::{AcpThread, AcpThreadHandle};
 use atlas_agent_manager::{
     Agent, AgentEnd, AgentManager, Closed, EndKind, Ended, FollowUp, Released, Residue,

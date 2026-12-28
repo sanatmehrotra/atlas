@@ -309,7 +309,7 @@ mod tests {
     mod host {
         use std::path::PathBuf;
 
-        use agent_client_protocol::schema::v1 as acp;
+        use agent_client_protocol::v1::schema as acp;
         use atlas_acp_thread::test_support::{FakeConnection, FakeHandle};
         use atlas_thread_metadata::{PathList, ThreadMetadata};
 

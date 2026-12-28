@@ -15,7 +15,7 @@
 
 use std::sync::Arc;
 
-use agent_client_protocol::schema::v1 as acp;
+use agent_client_protocol::v1::schema as acp;
 use atlas_agent_servers::{AdvertisedTools, SessionMcpOffer, SessionMcpRequest, SessionMcpServers};
 
 use super::host::ToolServerHost;
@@ -187,6 +187,7 @@ impl SessionMcpServers for SessionOffers {
         let mut entries: Vec<(&str, String)> = Vec::new();
         // What each server advertises, which is what gets pre-approved.
         let mut advertised = AdvertisedTools::none();
+        let mut guidance: Vec<&str> = Vec::new();
         for (tenant, decision) in decisions {
             tracing::info!(
                 target: "atlas::tool_servers",
@@ -197,6 +198,7 @@ impl SessionMcpServers for SessionOffers {
             if let (true, Some(url)) = (decision.includes(), self.host.url_at(tenant.path())) {
                 entries.push((tenant.name(), url));
                 advertised = advertised.with(tenant.name(), tenant.tools());
+                guidance.extend(tenant.guidance());
             }
         }
         if entries.is_empty() {
@@ -257,6 +259,7 @@ impl SessionMcpServers for SessionOffers {
             }
         })
         .advertising(advertised)
+        .guided_by(guidance.join("\n"))
     }
 }
 

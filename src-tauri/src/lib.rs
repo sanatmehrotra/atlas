@@ -114,6 +114,16 @@ pub fn run() {
         &context.config().identifier,
     ));
 
+    // The window's Wayland app id (and X11 class) is GLib's program name,
+    // which defaults to the name the binary was started by: `tryatlas` from
+    // the launcher, `atl` from a shell. A desktop finds a window's icon by
+    // matching that id to a launcher file, and neither names
+    // `dev.atlas.ide.desktop`, so the window had no icon in docks and
+    // switchers. The identifier is that file's name; a dev build's
+    // (`dev.atlas.ide.dev`) keeps it apart from the installed app.
+    #[cfg(target_os = "linux")]
+    gtk::glib::set_prgname(Some(context.config().identifier.as_str()));
+
     // A "Clear cache" / "Reset Atlas" the previous process scheduled runs here,
     // before logging opens its file and before the WebView opens its store.
     // See `commands::app_data_reset`.
@@ -455,8 +465,8 @@ pub fn run() {
             // a bounded queue and indexes each open project's corpus into its
             // per-project `atlas_memory::MemoryEngine`, off the chat hot path. The
             // `MemoryRegistry` is the cwd-keyed owner of every engine, shared by
-            // the indexer (write lock) and — later — the retrieve closure (read
-            // lock). Wired here so the queue + registry outlive every window.
+            // the indexer and retrieval. Wired here so the queue + registry
+            // outlive every window.
             let (job_tx, job_rx) = tokio::sync::mpsc::channel::<commands::memory_indexer::Job>(
                 commands::memory_indexer::QUEUE_CAPACITY,
             );
@@ -502,6 +512,9 @@ pub fn run() {
         .manage(CliLaunchState::new(initial_project))
         .manage(commands::memory_sharing::MemorySharingState::new())
         .manage(commands::shared_memory::SharedMemoryStore::new())
+        .manage(std::sync::Arc::new(
+            commands::memory_server::MemoryUse::default(),
+        ))
         // Owns the per-Project session stores and the capture worker
         // thread. Managed before `install_manager` runs its pipeline so a
         // delta arriving early finds it.
@@ -1052,12 +1065,13 @@ pub fn run() {
             commands::memory_sharing::memory_from_external_sessions_get,
             commands::memory_sharing::memory_from_external_sessions_set,
             commands::memory_sharing::memory_summarizer_get,
+            commands::memory_extract::memory_extraction_paused,
+            commands::memory_server::memory_agent_use,
             commands::memory_sharing::memory_summarizer_set,
             commands::shared_memory::memory_get_state,
             commands::shared_memory::memory_query,
             commands::shared_memory::memory_list_events,
             commands::shared_memory::memory_clear_project,
-            commands::shared_memory::memory_append_event,
             commands::shared_memory::memory_list_entries,
             commands::shared_memory::memory_edit_entry,
             commands::shared_memory::memory_forget_entry,

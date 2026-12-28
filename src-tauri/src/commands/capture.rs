@@ -4791,7 +4791,7 @@ impl OutboundMiddleware<SessionDeltaEnvelope> for CaptureMiddleware {
 /// prompt it is announced before anything reaches disk. What separates the two
 /// is how the call ends, so the caller records writes only for a call that
 /// ended `completed` — see the note there.
-fn diff_paths(blocks: &[ToolContentBlock]) -> Vec<String> {
+pub(super) fn diff_paths(blocks: &[ToolContentBlock]) -> Vec<String> {
     blocks
         .iter()
         .filter_map(|block| match block {

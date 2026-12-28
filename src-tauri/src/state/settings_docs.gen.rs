@@ -123,7 +123,7 @@ const SETTINGS_DOCS: &[(&str, &str)] = &[
     ),
     (
         "memoryDreams",
-        "# Once a day, when there are new sessions, ask the memory model to propose\n# changes to shared memory (add, merge, archive, rewrite, link). Proposals\n# wait in Memory > Review; nothing is applied without you. Uses the same model\n# and consent as extraction. (default: false) A project can turn it off, never\n# on, in its own .atlas/config.toml.",
+        "# Once a day, when there are new sessions, ask the memory model to propose\n# changes to shared memory (add, merge, archive, rewrite, link). Proposals\n# wait in Memory > Review; nothing is applied without you. Runs only in a\n# project with a provider chosen in the Memory panel: the same model, key and\n# consent as extraction. (default: false) A project can turn it off, never on,\n# in its own .atlas/config.toml.",
     ),
     (
         "memoryRepoMirror",

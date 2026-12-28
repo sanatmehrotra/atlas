@@ -51,7 +51,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use agent_client_protocol::schema::v1 as acp;
+use agent_client_protocol::v1::schema as acp;
 use atlas_remote_control::gate::Refusal;
 use atlas_remote_control::host::BoxFuture;
 use atlas_remote_control::wire::{

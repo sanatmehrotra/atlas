@@ -9,7 +9,7 @@ mod support;
 
 use std::sync::{Arc, Mutex};
 
-use agent_client_protocol::schema::v1 as acp;
+use agent_client_protocol::v1::schema as acp;
 use atlas_agent_servers::{AdvertisedTools, SessionMcpOffer, SessionMcpRequest, SessionMcpServers};
 use serde_json::json;
 
