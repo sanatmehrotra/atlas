@@ -114,6 +114,16 @@ pub fn run() {
         &context.config().identifier,
     ));
 
+    // The window's Wayland app id (and X11 class) is GLib's program name,
+    // which defaults to the name the binary was started by: `tryatlas` from
+    // the launcher, `atl` from a shell. A desktop finds a window's icon by
+    // matching that id to a launcher file, and neither names
+    // `dev.atlas.ide.desktop`, so the window had no icon in docks and
+    // switchers. The identifier is that file's name; a dev build's
+    // (`dev.atlas.ide.dev`) keeps it apart from the installed app.
+    #[cfg(target_os = "linux")]
+    gtk::glib::set_prgname(Some(context.config().identifier.as_str()));
+
     // A "Clear cache" / "Reset Atlas" the previous process scheduled runs here,
     // before logging opens its file and before the WebView opens its store.
     // See `commands::app_data_reset`.
