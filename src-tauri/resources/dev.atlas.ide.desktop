@@ -2,7 +2,7 @@
 Name=Atlas
 Comment=Atlas — agent-first ideation and planning tool
 Exec=tryatlas %U
-Icon=atlas
+Icon=dev.atlas.ide
 Type=Application
 Terminal=false
 StartupNotify=true

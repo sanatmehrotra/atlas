@@ -195,7 +195,7 @@ if [ -n "$TARBALL" ]; then
   listing="$(tar -tzf "$TARBALL")"
   bad=""
   for want in bin/atlas bin/atl bin/tryatlas install.sh uninstall.sh \
-    share/applications/dev.atlas.ide.desktop share/icons/hicolor/512x512/apps/atlas.png; do
+    share/applications/dev.atlas.ide.desktop share/icons/hicolor/512x512/apps/dev.atlas.ide.png; do
     grep -q "^atlas-[^/]*/${want}$" <<<"$listing" || bad+="missing ${want}"$'\n'
   done
   if [ -z "$bad" ]; then
