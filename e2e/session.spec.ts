@@ -138,3 +138,22 @@ test("a fresh install suggests agents, and installing one starts the chat on it"
   await page.keyboard.type("Hello");
   await expect(page.getByRole("button", { name: "Send message" })).toBeEnabled();
 });
+
+test("the plan review's bypass choice holds both of its lines", async ({ page }) => {
+  await openScenario(page, "chat-tools");
+  // The scenario's own prompt first: the plan review queues behind it.
+  const card = page.getByTestId("permission-card");
+  await expect(card).toBeVisible({ timeout: 30_000 });
+  const once = card.getByRole("button", { name: "1 Yes ↵", exact: true });
+  await once.focus();
+  await once.click();
+  await page.evaluate(() => void window.__atlasMock?.actions.requestPermissionPlan());
+
+  const bypass = page
+    .getByTestId("plan-review")
+    .getByRole("button", { name: /Yes, and bypass permissions/ });
+  await expect(bypass).toBeVisible();
+  // Its label is two lines by design, in a button whose size fixes a height:
+  // the second line must be inside it, not over whatever follows.
+  expect(await bypass.evaluate((button) => button.scrollHeight - button.clientHeight)).toBe(0);
+});
